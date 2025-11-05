@@ -3,6 +3,7 @@ using AiCoreApi.Common.Extensions;
 using AiCoreApi.Models.DbModels;
 using AiCoreApi.Models.ViewModels;
 using System.Security.Claims;
+using Newtonsoft.Json;
 
 namespace AiCoreApi.Common
 {
@@ -10,38 +11,48 @@ namespace AiCoreApi.Common
     {
         private readonly IHttpContextAccessor? _httpContextAccessor;
         public readonly UserContextAccessor UserContext;
+        [JsonIgnore] public readonly IAgentsHelper? AgentsHelper;
 
         public RequestAccessor(
             IHttpContextAccessor httpContextAccessor,
-            UserContextAccessor userContextAccessor
+            UserContextAccessor userContextAccessor,
+            IAgentsHelper? agentsHelper = null 
             )
         {
+            AgentsHelper = agentsHelper; 
             if (httpContextAccessor == null)
                 return;
             UserContext = userContextAccessor;
             _httpContextAccessor = httpContextAccessor;
             UseMarkdown = GetParameter("use_markdown") != "false";
-            UseBing = GetParameter("use_bing") == "true";
             UseCachedPlan = GetParameter("use_cached_plan") != "false";
-            UseDebug = GetParameter("use_debug") == "true" && UserContext.HasRole(nameof(RoleEnum.Developer)) || UserContext.HasRole(nameof(RoleEnum.Admin));
+            UseDebug = GetParameter("use_debug") == "true" && (UserContext.HasRole(nameof(RoleEnum.Developer)) || UserContext.HasRole(nameof(RoleEnum.Admin)));
             DefaultConnectionNames = GetParameter("connection_name")?.Split(',').ToList() ?? new List<string>();
             TagsString = string.IsNullOrEmpty(GetParameter("tags")) ? "0" : GetParameter("tags");
             WorkspaceId = GetParameter("workspace_id") != null ? Convert.ToInt32(GetParameter("workspace_id")) : null;
             Query = GetParameter("q") ?? "";
 
-            if (_httpContextAccessor.HttpContext != null &&
-                _httpContextAccessor.HttpContext.User.Identity is ClaimsIdentity identity)
+            if (_httpContextAccessor.HttpContext != null)
             {
-                var claims = identity.Claims.ToDictionary(key => key.Type, value => value.Value);
-                // LoginTypeString
-                if (claims.ContainsKey(IdTokenClaims.LoginType))
+                if (_httpContextAccessor.HttpContext.User.Identity is ClaimsIdentity identity)
                 {
-                    LoginTypeString = claims[IdTokenClaims.LoginType];
-                }
-                // Login
-                if (claims.ContainsKey(ClaimTypes.NameIdentifier))
-                {
-                    Login = claims[ClaimTypes.NameIdentifier];
+                    IsPublicCall = false;
+                    var claims = identity.Claims.ToDictionary(key => key.Type, value => value.Value);
+                    // LoginTypeString
+                    if (claims.ContainsKey(IdTokenClaims.LoginType))
+                    {
+                        LoginTypeString = claims[IdTokenClaims.LoginType];
+                    }
+                    // Login
+                    if (claims.ContainsKey(ClaimTypes.NameIdentifier))
+                    {
+                        Login = claims[ClaimTypes.NameIdentifier];
+                    }
+                    // FullName
+                    if (claims.ContainsKey(IdTokenClaims.FullName))
+                    {
+                        FullName = claims[IdTokenClaims.FullName];
+                    }
                 }
                 // MessageDialog
                 var request = _httpContextAccessor.HttpContext.Request;
@@ -58,7 +69,6 @@ namespace AiCoreApi.Common
         {
             var request = serializedRequest.JsonGet<RequestAccessor>(); 
             UseMarkdown = request.UseMarkdown;
-            UseBing = request.UseBing;
             UseCachedPlan = request.UseCachedPlan;
             UseDebug = request.UseDebug;
             DefaultConnectionNames = request.DefaultConnectionNames;
@@ -70,8 +80,11 @@ namespace AiCoreApi.Common
             WorkspaceId = request.WorkspaceId;
         }
 
+        public string McpAuthHeader { get; set; }
+        public bool IsMcpCall { get; set; }
+        public bool IsWebHookCall { get; set; }
+        public bool IsPublicCall { get; set; }
         public bool UseMarkdown { get; set; }
-        public bool UseBing { get; set; }
         public bool UseCachedPlan { get; set; }
         public bool UseDebug { get; set; }
         public List<string> DefaultConnectionNames { get; set; }
@@ -79,13 +92,33 @@ namespace AiCoreApi.Common
         public string Query { get; set; }
         public string? LoginTypeString { get; set; }
         public string? Login { get; set; }
+        public string? FullName { get; set; }
         public int? WorkspaceId { get; set; }
+        public int? AgentId { get; set; }
         public MessageDialogViewModel? MessageDialog { get; set; }
 
-        public List<int> Tags => (TagsString ?? "")
-            .Split(',')
-            .Select(item => Convert.ToInt32(item))
-            .ToList();
+        private List<int>? _tags;
+        public List<int> Tags
+        {
+            get
+            {
+                if (_tags == null)
+                {
+                    _tags = (TagsString ?? "")
+                        .Split(',', StringSplitOptions.RemoveEmptyEntries)
+                        .Select(item => int.TryParse(item.Trim(), out var value) ? (int?)value : null)
+                        .Where(val => val.HasValue)
+                        .Select(val => val.Value)
+                        .ToList();
+                }
+                return _tags;
+            }
+            set
+            {
+                _tags = value;
+                TagsString = _tags == null ? "" : string.Join(",", _tags);
+            }
+        }
 
         public LoginTypeEnum LoginType => Enum.TryParse<LoginTypeEnum>(LoginTypeString, out var loginType) ? loginType : LoginTypeEnum.Password;
 

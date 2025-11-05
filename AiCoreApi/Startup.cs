@@ -1,4 +1,3 @@
-using System.Net;
 using AiCoreApi.Common;
 using System.Reflection;
 using AiCoreApi.Authorization;
@@ -10,17 +9,18 @@ using AiCoreApi.Common.KernelMemory;
 using AiCoreApi.Common.Extensions;
 using AiCoreApi.Common.Data;
 using AspNetCore.Authentication.Basic;
-using Polly;
-using Polly.Extensions.Http;
 using Microsoft.OpenApi.Models;
-using Prometheus;
+using AiCoreApi.Services.ProcessingServices;
+using AiCoreApi.Common.Monitoring;
+using AiCoreApi.Data.Processors;
+using AiCoreApi.SemanticKernel;
 
 namespace AiCoreApi;
 
 public class Startup
 {
     private readonly Config _config;
-    private static ILogger<Startup> _logger;
+
     public Startup(IConfiguration configuration)
     {
         _config = new Config();
@@ -52,7 +52,16 @@ public class Startup
         // More than twenty 'IServiceProvider' instances have been created for internal use by Entity Framework. ...
         // See: https://stackoverflow.com/questions/60047465/more-than-twenty-iserviceprovider-instances-have-been-created-for-internal-use
         services.AddSingleton<IDataSourceProvider, DataSourceProvider>(e => new DataSourceProvider(_config));
-        services.ForInterfacesMatching("^I").OfAssemblies(Assembly.GetExecutingAssembly()).AddTransients();
+        services.ForInterfacesMatching("^I.*Processor$")
+            .OfAssemblies(Assembly.GetExecutingAssembly())
+            .AddScoped();
+        services.ForInterfacesMatching("^I(?!.*Processor$).*")
+            .OfAssemblies(Assembly.GetExecutingAssembly())
+            .AddTransients();
+        services.AddScoped<IPlannerHelpers, PlannerHelpers>();
+        services.AddScoped<IAgentRegistry, AgentRegistry>();
+        services.AddScoped<IAgentExecutor, AgentExecutor>();
+
         services.AddStackExchangeRedisCache(options =>
         {
             options.Configuration = _config.DistributedCacheUrl;
@@ -61,69 +70,52 @@ public class Startup
                 EndPoints = { _config.DistributedCacheUrl },
                 Password = _config.DistributedCachePassword,
             };
-        });
-        services.AddTransient<Db>();
+        }); 
+        services.AddScoped<Db>();
+        services.AddDbContextFactory<Db>();
         services.AddHttpContextAccessor();
-        services.AddSingleton(sp => sp);
+        services.AddSingleton<IMetricsAccessor, MetricsAccessor>();
         services.AddScoped<RequestAccessor>();
         services.AddScoped<UserContextAccessor>();
         services.AddScoped<ResponseAccessor>();
-        services.AddSingleton<ExtendedConfig>();
-        // TODO: avoid mixing IoC strategies https://learn.microsoft.com/en-us/dotnet/core/extensions/dependency-injection-guidelines#recommendations
-        var serviceProvider = services.BuildServiceProvider();
-        _logger = serviceProvider.GetRequiredService<ILogger<Startup>>();
-        var extendedConfig = serviceProvider.GetRequiredService<ExtendedConfig>();
-        services.AddSingleton<IFileIngestionClient>(sp => new FileIngestionClient(sp));
-
-        var tokenValidationParameters = new TokenValidationParameters
+        services.AddSingleton(sp =>
         {
-            ValidateAudience = true,
-            ValidateIssuer = true,
-            ValidateLifetime = true,
-            LifetimeValidator = (notBefore, expires, _, _) => notBefore <= DateTime.UtcNow && expires > DateTime.UtcNow,
-            ValidateIssuerSigningKey = true,
-            ValidAudience = extendedConfig.AuthAudience,
-            ValidIssuer = extendedConfig.AuthIssuer,
-            IssuerSigningKey = extendedConfig.AuthSecurityKey.GetSymmetricSecurityKey(),
-            ClockSkew = TimeSpan.Zero,
-        };
+            var cfg = new ExtendedConfig();
+            var settings = sp.GetRequiredService<ISettingsProcessor>();
+            cfg.Reset(settings);
+            return cfg;
+        });
+        services.AddConfiguredHttpClients();
 
-        services.AddSingleton(tokenValidationParameters);
-        services.AddHttpContextAccessor();
-        services.AddScoped<OpenAiHttpCallHandler>();
-        //services.AddTransient(sp => new OpenAiHttpCallHandler(extendedConfig, sp));
-        services.AddHttpClient("RetryClient", httpClient =>
-            {
-                httpClient.Timeout = TimeSpan.FromMinutes(3); // wait 3 min instead of 100 sec by default
-            })
-            .SetHandlerLifetime(TimeSpan.FromMinutes(4))
-            .AddPolicyHandler(GetRetryPolicy())
-            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
-            {
-                Proxy = string.IsNullOrEmpty(extendedConfig.Proxy) ? null : new WebProxy(new Uri(extendedConfig.Proxy)),
-                ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
-            })
-            .ConfigurePrimaryHttpMessageHandler<OpenAiHttpCallHandler>();
+        services.AddSingleton<IFileIngestionClient, FileIngestionClient>();
 
-        services.AddHttpClient("NoRetryClient", httpClient =>
+        services.AddSingleton(sp =>
+        {
+            var ext = sp.GetRequiredService<ExtendedConfig>();
+            return new TokenValidationParameters
             {
-                httpClient.Timeout = TimeSpan.FromMinutes(3); // wait 3 min instead of 100 sec by default
-            })
-            .SetHandlerLifetime(TimeSpan.FromMinutes(4))
-            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
-            {
-                Proxy = string.IsNullOrEmpty(extendedConfig.Proxy) ? null : new WebProxy(new Uri(extendedConfig.Proxy)),
-                ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
-            })
-            .ConfigurePrimaryHttpMessageHandler<OpenAiHttpCallHandler>();
+                ValidateAudience = true,
+                ValidateIssuer = true,
+                ValidateLifetime = true,
+                LifetimeValidator = (notBefore, expires, _, _) =>
+                    notBefore <= DateTime.UtcNow && expires > DateTime.UtcNow,
+                ValidateIssuerSigningKey = true,
+                ValidAudience = ext.AuthAudience,
+                ValidIssuer = ext.AuthIssuer,
+                IssuerSigningKey = ext.AuthSecurityKey.GetSymmetricSecurityKey(),
+                ClockSkew = TimeSpan.Zero,
+            };
+        });
+
+        services.AddScoped<LlmHttpCallHandler>();
 
         var combinedAuthenticationScheme = "Combined";
         services.AddAuthentication(options =>
-            {
-                options.DefaultAuthenticateScheme = combinedAuthenticationScheme;
-                options.DefaultChallengeScheme = combinedAuthenticationScheme;
-                options.DefaultScheme = combinedAuthenticationScheme;
-            })
+        {
+            options.DefaultAuthenticateScheme = combinedAuthenticationScheme;
+            options.DefaultChallengeScheme = combinedAuthenticationScheme;
+            options.DefaultScheme = combinedAuthenticationScheme;
+        })
             .AddPolicyScheme(combinedAuthenticationScheme, "Bearer / Basic", options =>
             {
                 options.ForwardDefaultSelector = context =>
@@ -135,11 +127,13 @@ public class Startup
                     return JwtBearerDefaults.AuthenticationScheme;
                 };
             })
-            .AddJwtBearer(options => { options.TokenValidationParameters = tokenValidationParameters; })
+            .AddJwtBearer()
             .AddBasic<BasicUserValidationService>(options => { options.SuppressWWWAuthenticateHeader = true; });
 
-        //services.AddTransient(sp => new HttpClient(new OpenAiHttpCallHandler(extendedConfig, sp)));
-        services.AddAutoMapper(typeof(Startup));
+        services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
+            .Configure<TokenValidationParameters>((o, tvp) => o.TokenValidationParameters = tvp);
+
+        services.AddAutoMapper(config => {}, Assembly.GetExecutingAssembly());
         services.AddHealthChecks();
         services.AddControllers().AddNewtonsoftJson(options => options.SerializerSettings.ReferenceLoopHandling = Newtonsoft.Json.ReferenceLoopHandling.Ignore);
         services.AddEndpointsApiExplorer();
@@ -152,7 +146,7 @@ public class Startup
                 Description = "API to work with AI Core. Most endpoints are for administration and configuration. Its required to use Auth Code Flow + PKCE to use them.\n\n" +
                     "Endpoint for API integration using Basic Authentication:\n\n" +
                     "/api/v1/agents/{agentName}/isEnabled\n\n" +
-                    "/api/v1/tags/my\n\n" + 
+                    "/api/v1/tags/my\n\n" +
                     "/api/v1/copilot/chat\n\n" +
                     "/api/v1/copilot/search\n\n" +
                     "/api/v1/copilot/transcript",
@@ -186,12 +180,25 @@ public class Startup
                 }
             });
         });
-        services.AddLogging(loggingBuilder =>
-        {
-            loggingBuilder.ClearProviders();
-            loggingBuilder.AddConsole(opt => opt.LogToStandardErrorThreshold = Enum.Parse<LogLevel>(extendedConfig.LogLevel));
-            loggingBuilder.AddDebug();
-        });
+
+        var monitoringConfig = new MonitoringConfig();
+        services.AddSingleton(monitoringConfig);
+        services.AddMonitoring(monitoringConfig);
+
+        services.AddMcpServer()
+            .WithHttpTransport()
+            .WithListToolsHandler(async (listContext, listCancellationToken) =>
+            {
+                var mcpListCallServices = listContext.Services!.GetRequiredService<IMcpServerProcessingService>();
+                var result = await mcpListCallServices.ListTools(listContext, listCancellationToken);
+                return await result;
+            })
+            .WithCallToolHandler(async (execContext, execCancellationToken) =>
+            {
+                var mcpExecCallServices = execContext.Services!.GetRequiredService<IMcpServerProcessingService>();
+                var result = await mcpExecCallServices.CallTool(execContext, execCancellationToken);
+                return await result;
+            });
     }
 
     public void Configure(IApplicationBuilder app, IWebHostEnvironment env)
@@ -214,8 +221,12 @@ public class Startup
         app.UseAuthorization();
         app.UseCors("CorsPolicy");
 
-        app.UseMetricServer();
-        app.UseHttpMetrics(); 
+        var monitoringConfig = app.ApplicationServices.GetRequiredService<MonitoringConfig>();
+        if (monitoringConfig.EnableOpenTelemetry && monitoringConfig.EnablePrometheusExporter)
+        {
+            app.UseOpenTelemetryPrometheusScrapingEndpoint();
+        }
+
         app.UseMiddleware<ExceptionHandlingMiddleware>();
 
         app.UseEndpoints(endpoints =>
@@ -225,24 +236,9 @@ public class Startup
             {
                 ResponseWriter = UIResponseWriter.WriteHealthCheckUIResponse
             });
+            endpoints.MapMcp("/mcp");
         });
     }
 
-    private IAsyncPolicy<HttpResponseMessage> GetRetryPolicy() => HttpPolicyExtensions
-        .HandleTransientHttpError()
-        .OrResult(msg =>
-        {
-            var nonSuccessRequest = 
-                msg.StatusCode != HttpStatusCode.OK && 
-                msg.StatusCode != HttpStatusCode.Accepted &&
-                msg.StatusCode != (HttpStatusCode)424 &&
-                msg.StatusCode != HttpStatusCode.NoContent;
-            if (nonSuccessRequest)
-            {
-                _logger.LogWarning("Startup: {0}, url: {1}, request headers: {2}, code: {3}, body: {4}, response headers: {5}", "GetRetryPolicy",
-                    msg.RequestMessage.RequestUri, msg.RequestMessage.Headers, msg.StatusCode, msg.Content.ReadAsStringAsync().Result, msg.Headers);
-            }
-            return nonSuccessRequest;
-        })
-        .WaitAndRetryAsync(7, retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)));
+
 }

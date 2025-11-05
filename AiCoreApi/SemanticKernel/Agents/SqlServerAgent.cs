@@ -1,7 +1,6 @@
 using System.Text.Json;
 using Microsoft.SemanticKernel;
 using AiCoreApi.Models.DbModels;
-using System.Web;
 using AiCoreApi.Common;
 using AiCoreApi.Data.Processors;
 using Microsoft.Data.SqlClient;
@@ -24,12 +23,12 @@ namespace AiCoreApi.SemanticKernel.Agents
         private readonly ResponseAccessor _responseAccessor;
 
         public SqlServerAgent(
+            IBaseAgentHelper baseAgentHelper,
             IConnectionProcessor connectionProcessor,
             IEntraTokenProvider entraTokenProvider,
             RequestAccessor requestAccessor,
             ResponseAccessor responseAccessor,
-            ExtendedConfig extendedConfig,
-            ILogger<SqlServerAgent> logger) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ILogger<SqlServerAgent> logger) : base(baseAgentHelper, logger)
         {
             _connectionProcessor = connectionProcessor;
             _entraTokenProvider = entraTokenProvider;
@@ -39,14 +38,13 @@ namespace AiCoreApi.SemanticKernel.Agents
 
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
             var connectionName = agent.Content[AgentContentParameters.ConnectionName].Value;
-            var sqlQuery = ApplyParameters(agent.Content[AgentContentParameters.SqlQuery].Value, parameters);
+            var sqlQuery = await GetParameterValueAsync(AgentContentParameters.SqlQuery);
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Request", sqlQuery);
             var connections = await _connectionProcessor.List(_requestAccessor.WorkspaceId);
-            var connection = GetConnection(_requestAccessor, _responseAccessor, connections, ConnectionType.SqlServer, _debugMessageSenderName, connectionName: connectionName);
+            var connection = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.SqlServer, _debugMessageSenderName, connectionName: connectionName);
             var result = await ExecuteScript(sqlQuery, connection);
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Response", result);
             return result;
@@ -63,28 +61,36 @@ namespace AiCoreApi.SemanticKernel.Agents
                 sqlServerConnection.AccessToken = accessToken;
             }
             sqlServerConnection.Open();
-            using var command = new SqlCommand(script, sqlServerConnection);
-            using var reader = await command.ExecuteReaderAsync();
-            var tables = new List<List<Dictionary<string, object>>>();
-            do
+            await using var command = new SqlCommand(script, sqlServerConnection);
+            try
             {
-                var rows = new List<Dictionary<string, object>>();
-                while (reader.Read())
+                await using var reader = await command.ExecuteReaderAsync();
+                var tables = new List<List<Dictionary<string, object>>>();
+                do
                 {
-                    var row = new Dictionary<string, object>();
-                    for (int i = 0; i < reader.FieldCount; i++)
+                    var rows = new List<Dictionary<string, object>>();
+                    while (reader.Read())
                     {
-                        row[reader.GetName(i)] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                        var row = new Dictionary<string, object>();
+                        for (var i = 0; i < reader.FieldCount; i++)
+                        {
+                            row[reader.GetName(i)] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                        }
+                        rows.Add(row);
                     }
-                    rows.Add(row);
-                }
-                if (rows.Count > 0)
-                {
-                    tables.Add(rows);
-                }
+                    if (rows.Count > 0)
+                    {
+                        tables.Add(rows);
+                    }
 
-            } while (reader.NextResult());
-            return JsonSerializer.Serialize(tables);
+                } while (reader.NextResult());
+                return JsonSerializer.Serialize(tables);
+            }
+            catch (Exception ex)
+            {
+                _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Error:", $"{ex.Message}, query:{Environment.NewLine}{script}");
+                throw;
+            }
         }
     }
 

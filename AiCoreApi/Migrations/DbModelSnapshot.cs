@@ -43,6 +43,10 @@ namespace AiCoreApi.Migrations
                         .HasColumnType("text")
                         .HasColumnName("description");
 
+                    b.Property<string>("FlowName")
+                        .HasColumnType("text")
+                        .HasColumnName("flow_name");
+
                     b.Property<bool>("IsEnabled")
                         .HasColumnType("boolean")
                         .HasColumnName("is_enabled");
@@ -242,6 +246,129 @@ namespace AiCoreApi.Migrations
                         .HasName("pk_document_metadata");
 
                     b.ToTable("document_metadata");
+                });
+
+            modelBuilder.Entity("AiCoreApi.Models.DbModels.EvaluationHistoryModel", b =>
+                {
+                    b.Property<int>("EvaluationHistoryId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasColumnName("evaluation_history_id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("EvaluationHistoryId"));
+
+                    b.Property<string>("AgentName")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("agent_name");
+
+                    b.Property<DateTime>("Created")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created");
+
+                    b.Property<string>("CreatedBy")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("created_by");
+
+                    b.Property<int>("EvaluationId")
+                        .HasColumnType("integer")
+                        .HasColumnName("evaluation_id");
+
+                    b.Property<string>("EvaluationLlmModel")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("evaluation_llm_model");
+
+                    b.Property<string>("EvaluationPrompt")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("evaluation_prompt");
+
+                    b.Property<List<EvaluationHistoryQuestionModel>>("Questions")
+                        .IsRequired()
+                        .HasColumnType("jsonb")
+                        .HasColumnName("questions");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("status");
+
+                    b.Property<int>("WorkspaceId")
+                        .HasColumnType("integer")
+                        .HasColumnName("workspace_id");
+
+                    b.HasKey("EvaluationHistoryId")
+                        .HasName("pk_evaluation_history");
+
+                    b.ToTable("evaluation_history");
+                });
+
+            modelBuilder.Entity("AiCoreApi.Models.DbModels.EvaluationModel", b =>
+                {
+                    b.Property<int>("EvaluationId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasColumnName("evaluation_id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("EvaluationId"));
+
+                    b.Property<string>("AgentName")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("agent_name");
+
+                    b.Property<DateTime>("Created")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created");
+
+                    b.Property<string>("CreatedBy")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("created_by");
+
+                    b.Property<string>("EvaluationLlmModel")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("evaluation_llm_model");
+
+                    b.Property<string>("EvaluationPrompt")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("evaluation_prompt");
+
+                    b.Property<DateTime?>("LastRun")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_run");
+
+                    b.Property<int>("LastScore")
+                        .HasColumnType("integer")
+                        .HasColumnName("last_score");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("name");
+
+                    b.Property<string>("Progress")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("progress");
+
+                    b.Property<List<EvaluationQuestionModel>>("Questions")
+                        .IsRequired()
+                        .HasColumnType("jsonb")
+                        .HasColumnName("questions");
+
+                    b.Property<int>("WorkspaceId")
+                        .HasColumnType("integer")
+                        .HasColumnName("workspace_id");
+
+                    b.HasKey("EvaluationId")
+                        .HasName("pk_evaluation");
+
+                    b.ToTable("evaluation");
                 });
 
             modelBuilder.Entity("AiCoreApi.Models.DbModels.GroupModel", b =>
@@ -444,7 +571,7 @@ namespace AiCoreApi.Migrations
                         new
                         {
                             LoginId = 1,
-                            Created = new DateTime(2025, 4, 13, 17, 39, 39, 810, DateTimeKind.Utc).AddTicks(4300),
+                            Created = new DateTime(2025, 9, 11, 22, 17, 32, 104, DateTimeKind.Utc).AddTicks(5418),
                             CreatedBy = "system",
                             Email = "admin@viacode.com",
                             FullName = "Admin",
@@ -455,6 +582,57 @@ namespace AiCoreApi.Migrations
                             Role = 2,
                             TokensLimit = 0
                         });
+                });
+
+            modelBuilder.Entity("AiCoreApi.Models.DbModels.NotificationModel", b =>
+                {
+                    b.Property<int>("NotificationId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasColumnName("notification_id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("NotificationId"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<bool>("InProgress")
+                        .HasColumnType("boolean")
+                        .HasColumnName("in_progress");
+
+                    b.Property<bool>("IsRead")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_read");
+
+                    b.Property<string>("Message")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("message");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("title");
+
+                    b.Property<string>("Type")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("type");
+
+                    b.Property<string>("User")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("user");
+
+                    b.Property<int>("WorkspaceId")
+                        .HasColumnType("integer")
+                        .HasColumnName("workspace_id");
+
+                    b.HasKey("NotificationId")
+                        .HasName("pk_notifications");
+
+                    b.ToTable("notifications");
                 });
 
             modelBuilder.Entity("AiCoreApi.Models.DbModels.RbacGroupSyncModel", b =>
@@ -724,6 +902,10 @@ namespace AiCoreApi.Migrations
                     b.Property<bool>("IsRetriable")
                         .HasColumnType("boolean")
                         .HasColumnName("is_retriable");
+
+                    b.Property<int?>("LockerTaskId")
+                        .HasColumnType("integer")
+                        .HasColumnName("locker_task_id");
 
                     b.Property<int>("State")
                         .HasColumnType("integer")

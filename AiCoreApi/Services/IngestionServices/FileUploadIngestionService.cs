@@ -30,7 +30,7 @@ namespace AiCoreApi.Services.IngestionServices
 
         public async Task Process(IngestionModel ingestion, int taskId)
         {
-            var metadata = _documentMetadataProcessor.GetByIngestion(ingestion.IngestionId);
+            var metadata = await _documentMetadataProcessor.GetByIngestion(ingestion.IngestionId);
             var file = ingestion.Content["File"];
             var fileName = ingestion.Content["FileName"];
             var translateStepModel = await _dataIngestionHelperService.GetTranslateStepModel(ingestion);
@@ -77,6 +77,21 @@ namespace AiCoreApi.Services.IngestionServices
             ingestion.Content["File"] = "";
             ingestion.LastSync = DateTime.UtcNow;
             await _ingestionProcessor.Set(ingestion, null);
+        }
+
+        public async Task<string> GetFile(IngestionModel ingestion, string fileId)
+        {
+            throw new NotImplementedException();
+        }
+
+        public async Task<string> GetFileByPath(IngestionModel ingestion, string filePath)
+        {
+            throw new NotImplementedException();
+        }
+
+        public async Task SetFile(IngestionModel ingestion, string fileId, string articleText)
+        {
+            throw new NotImplementedException();
         }
 
         private async Task<List<FileModel>> GetFiles(string base64File, string fileName)

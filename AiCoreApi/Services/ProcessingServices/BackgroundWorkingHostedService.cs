@@ -1,68 +1,101 @@
 using System.Runtime;
 using AiCoreApi.Common;
+using AiCoreApi.Common.Monitoring;
+using AiCoreApi.Data.Processors;
 using AiCoreApi.Services.ProcessingServices.AgentsHandlers;
 
 namespace AiCoreApi.Services.ProcessingServices
 {
-    public class BackgroundWorkingHostedService : IHostedService
+    public sealed class BackgroundWorkingHostedService : BackgroundService
     {
-        private readonly ISchedulerAgentService _schedulerAgentService;
-        private readonly IBackgroundWorkerAgentService _backgroundWorkerAgentService;
-        private readonly IAzureServiceBusListenerAgentService _azureServiceBusListenerAgentService;
-        private readonly IRabbitMqListenerAgentService _rabbitMqListenerAgentService;
-        private readonly IDebugLogsProcessingService _debugLogsProcessingService;
+        private readonly IServiceScopeFactory _scopeFactory;
         private readonly IInstanceSync _instanceSync;
         private readonly Config _config;
+        private readonly ILogger<BackgroundWorkingHostedService> _logger;
+        private DateTime _lastSettingsResetTime = DateTime.MinValue;
+        private const int SettingsResetIntervalSeconds = 15;
 
         public BackgroundWorkingHostedService(
-            ISchedulerAgentService schedulerAgentService,
-            IBackgroundWorkerAgentService backgroundWorkerAgentService,
-            IAzureServiceBusListenerAgentService azureServiceBusListenerAgentService,
-            IRabbitMqListenerAgentService rabbitMqListenerAgentService,
-            IDebugLogsProcessingService debugLogsProcessingService,
+            IServiceScopeFactory scopeFactory,
             IInstanceSync instanceSync,
-            Config config)
+            Config config,
+            ILogger<BackgroundWorkingHostedService> logger)
         {
-            _schedulerAgentService = schedulerAgentService;
-            _backgroundWorkerAgentService = backgroundWorkerAgentService;
-            _azureServiceBusListenerAgentService = azureServiceBusListenerAgentService;
-            _rabbitMqListenerAgentService = rabbitMqListenerAgentService;
-            _debugLogsProcessingService = debugLogsProcessingService;
+            _scopeFactory = scopeFactory;
             _instanceSync = instanceSync;
             _config = config;
+            _logger = logger;
         }
 
-        public async Task StartAsync(CancellationToken cancellationToken)
+        protected override async Task ExecuteAsync(CancellationToken ct)
         {
-            while (!cancellationToken.IsCancellationRequested)
+            var timer = new PeriodicTimer(TimeSpan.FromSeconds(3));
+
+            try
             {
-                await _azureServiceBusListenerAgentService.ProcessTask();
-                await _rabbitMqListenerAgentService.ProcessTask();
-                await _debugLogsProcessingService.ProcessTask();
-                if (_instanceSync.IsMainInstance)
+                while (await timer.WaitForNextTickAsync(ct))
                 {
-                    await _backgroundWorkerAgentService.ProcessTask();
-                    await _schedulerAgentService.ProcessTask();
+                    using var scope = _scopeFactory.CreateScope();
+
+                    var extendedConfig = scope.ServiceProvider.GetRequiredService<ExtendedConfig>();
+                    var settingsProcessor = scope.ServiceProvider.GetRequiredService<ISettingsProcessor>();
+                    var agentsProcessor = scope.ServiceProvider.GetRequiredService<IAgentsProcessor>();
+                    var schedulerAgentService = scope.ServiceProvider.GetRequiredService<ISchedulerAgentService>();
+                    var backgroundWorkerAgentService = scope.ServiceProvider.GetRequiredService<IBackgroundWorkerAgentService>();
+                    var azureServiceBusListenerService = scope.ServiceProvider.GetRequiredService<IAzureServiceBusListenerAgentService>();
+                    var rabbitListenerService = scope.ServiceProvider.GetRequiredService<IRabbitMqListenerAgentService>();
+                    var imapListenerService = scope.ServiceProvider.GetRequiredService<IImapListenerAgentService>();
+                    var debugLogsProcessingService = scope.ServiceProvider.GetRequiredService<IDebugLogsProcessingService>();
+                    var graphMailListenerAgentService = scope.ServiceProvider.GetRequiredService<IGraphMailListenerAgentService>();
+                    var graphTeamsListenerAgentService = scope.ServiceProvider.GetRequiredService<IGraphTeamsListenerAgentService>();
+
+                    var agents = await agentsProcessor.List(null);
+
+                    var tasks = new List<Task>
+                    {
+                        azureServiceBusListenerService.ProcessTask(agents),
+                        rabbitListenerService.ProcessTask(agents),
+                        debugLogsProcessingService.ProcessTask()
+                    };
+
+                    if (_instanceSync.IsMainInstance)
+                    {
+                        tasks.Add(backgroundWorkerAgentService.ProcessTask());
+                        tasks.Add(schedulerAgentService.ProcessTask(agents));
+                        tasks.Add(imapListenerService.ProcessTask(agents));
+                        tasks.Add(graphMailListenerAgentService.ProcessTask(agents));
+                        tasks.Add(graphTeamsListenerAgentService.ProcessTask(agents));
+                    }
+
+                    await Task.WhenAll(tasks);
+
+                    MaybeCompactLoh();
+
+                    if ((DateTime.UtcNow - _lastSettingsResetTime).TotalSeconds > SettingsResetIntervalSeconds)
+                    {
+                        extendedConfig.Reset(settingsProcessor);
+                        _lastSettingsResetTime = DateTime.UtcNow;
+                    }
                 }
-                await Task.Run(AutoCompactLargeObjectHeap, cancellationToken);
-                // Await all tasks to complete in parallel
-                //await Task.WhenAll(backgroundWorkerTask, schedulerTask, azureServiceBusListenerTask, autoCompactTask);
-                await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken);
             }
-        }
-
-        private void AutoCompactLargeObjectHeap()
-        {
-            if (_config.AutoCompactLargeObjectHeap)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) {  }
+            catch (Exception ex)
             {
-                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-                GC.Collect();
+                _logger.LogError(ex, "BackgroundWorkingHostedService crashed.");
             }
         }
 
-        public Task StopAsync(CancellationToken cancellationToken)
+        private DateTime _lastLohCompactUtc = DateTime.MinValue;
+        private void MaybeCompactLoh()
         {
-            return Task.CompletedTask;
+            if (!_config.AutoCompactLargeObjectHeap) 
+                return;
+            if ((DateTime.UtcNow - _lastLohCompactUtc) < TimeSpan.FromMinutes(5)) 
+                return;
+
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect();
+            _lastLohCompactUtc = DateTime.UtcNow;
         }
     }
 }

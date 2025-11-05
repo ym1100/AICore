@@ -1,5 +1,4 @@
 using System.Net.Http.Headers;
-using System.Web;
 using Microsoft.SemanticKernel;
 using AiCoreApi.Models.DbModels;
 using AiCoreApi.Common;
@@ -30,12 +29,12 @@ namespace AiCoreApi.SemanticKernel.Agents
         private readonly IHttpClientFactory _httpClientFactory;
 
         public WhisperAgent(
+            IBaseAgentHelper baseAgentHelper,
             IConnectionProcessor connectionProcessor,
             RequestAccessor requestAccessor,
             ResponseAccessor responseAccessor,
             IHttpClientFactory httpClientFactory,
-            ExtendedConfig extendedConfig,
-            ILogger<WhisperAgent> logger) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ILogger<WhisperAgent> logger) : base(baseAgentHelper, logger)
         {
             _connectionProcessor = connectionProcessor;
             _requestAccessor = requestAccessor;
@@ -45,17 +44,17 @@ namespace AiCoreApi.SemanticKernel.Agents
 
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
-            var base64Audio = ApplyParameters(agent.Content[AgentContentParameters.Base64Audio].Value, parameters);
-            var extension = ApplyParameters(agent.Content[AgentContentParameters.Extension].Value, parameters);
-            var mimeType = ApplyParameters(agent.Content[AgentContentParameters.MimeType].Value, parameters);
+            var base64Audio = await GetParameterValueAsync(AgentContentParameters.Base64Audio);
+            var extension = await GetParameterValueAsync(AgentContentParameters.Extension);
+            var mimeType = await GetParameterValueAsync(AgentContentParameters.MimeType);
             var connectionName = agent.Content[AgentContentParameters.ConnectionName].Value;
             if (_requestAccessor.MessageDialog.Messages!.Last().HasFiles())
             {
-                base64Audio = ApplyParameters(base64Audio, new Dictionary<string, string> { 
-                    { AgentPromptPlaceholders.FileDataPlaceholder, _requestAccessor.MessageDialog.Messages!.Last().Files!.First().Base64Data } });
+                base64Audio = await ApplyParametersAsync(base64Audio, new Dictionary<string, string> { 
+                    { AgentPromptPlaceholders.FileDataPlaceholder, _requestAccessor.MessageDialog.Messages!.Last().Files!.First().Base64Data }
+                });
             }
             return await Transcribe(base64Audio.StripBase64(), extension.Trim(' ', '.'), mimeType, connectionName);
         }
@@ -64,12 +63,12 @@ namespace AiCoreApi.SemanticKernel.Agents
         {
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Request", $"Extension: {extension}\r\nConnection: {connectionName}\r\nBase64Audio: {base64Audio.Length} bytes");
             var connections = await _connectionProcessor.List(_requestAccessor.WorkspaceId);
-            var connection = GetConnection(_requestAccessor, _responseAccessor, connections, ConnectionType.AzureWhisper, _debugMessageSenderName, connectionName: connectionName);
+            var connection = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.AzureWhisper, _debugMessageSenderName, connectionName: connectionName);
 
             var whisperApiKey = connection.Content["apiKey"];
             var whisperEndpoint = connection.Content["endpoint"];
 
-            using var httpClient = _httpClientFactory.CreateClient("RetryClient");
+            var httpClient = _httpClientFactory.CreateClient(HttpClients.RetryClient);
             httpClient.DefaultRequestHeaders.Add("api-key", whisperApiKey);
             var fileContent = new ByteArrayContent(Convert.FromBase64String(base64Audio));
             fileContent.Headers.ContentType = MediaTypeHeaderValue.Parse(mimeType);

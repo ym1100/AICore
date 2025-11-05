@@ -1,11 +1,11 @@
 using Microsoft.SemanticKernel;
 using AiCoreApi.Models.DbModels;
-using System.Web;
 using AiCoreApi.Common;
 using AiCoreApi.Common.Extensions;
 using AiCoreApi.Data.Processors;
 using HtmlAgilityPack;
 using System.Text.Json;
+using System.Text.Encodings.Web;
 
 namespace AiCoreApi.SemanticKernel.Agents
 {
@@ -25,6 +25,7 @@ namespace AiCoreApi.SemanticKernel.Agents
         {
             public const string QueryString = "queryString";
             public const string BingConnection = "bingConnection";
+            public const string MaxContentLength = "maxContentLength";
             public const string Count = "count";
             public const string OutputType = "outputType";
         }
@@ -35,12 +36,12 @@ namespace AiCoreApi.SemanticKernel.Agents
         private readonly IConnectionProcessor _connectionProcessor;
 
         public BingSearchAgent(
+            IBaseAgentHelper baseAgentHelper,
             RequestAccessor requestAccessor,
             ResponseAccessor responseAccessor,
             IHttpClientFactory httpClientFactory,
             IConnectionProcessor connectionProcessor,
-            ExtendedConfig extendedConfig,
-            ILogger<BingSearchAgent> logger) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ILogger<BingSearchAgent> logger) : base(baseAgentHelper, logger)
         {
             _requestAccessor = requestAccessor;
             _responseAccessor = responseAccessor;
@@ -48,13 +49,17 @@ namespace AiCoreApi.SemanticKernel.Agents
             _connectionProcessor = connectionProcessor;
         }
 
+        private const int DefaultMaxContentLength = 16384;
+
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
-            var queryString = ApplyParameters(agent.Content[AgentContentParameters.QueryString].Value, parameters);
-            queryString = ApplyParameters(queryString, new Dictionary<string, string>
+            var queryString = await GetParameterValueAsync(AgentContentParameters.QueryString);
+            var maxContentLength = await GetParameterValueAsync(AgentContentParameters.MaxContentLength);
+            if(string.IsNullOrEmpty(maxContentLength))
+                maxContentLength = DefaultMaxContentLength.ToString();
+            queryString = await ApplyParametersAsync(queryString, new Dictionary<string, string>
             {
                 {AgentPromptPlaceholders.HasFilesPlaceholder, _requestAccessor.MessageDialog.Messages.Last().HasFiles().ToString()},
                 {AgentPromptPlaceholders.FilesDataPlaceholder, _requestAccessor.MessageDialog.Messages.Last().GetFileContents()},
@@ -64,7 +69,7 @@ namespace AiCoreApi.SemanticKernel.Agents
 
             var bingConnectionName = agent.Content[AgentContentParameters.BingConnection].Value;
             var connections = await _connectionProcessor.List(_requestAccessor.WorkspaceId);
-            var bingConnection = GetConnection(_requestAccessor, _responseAccessor, connections, ConnectionType.BingApi, _debugMessageSenderName, connectionName: bingConnectionName);
+            var bingConnection = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.BingApi, _debugMessageSenderName, connectionName: bingConnectionName);
 
             var count = int.Parse(agent.Content[AgentContentParameters.Count].Value);
             var outputType = agent.Content.TryGetValue(AgentContentParameters.OutputType, out var ot) ? ot.Value : "snippetTexts";
@@ -82,13 +87,16 @@ namespace AiCoreApi.SemanticKernel.Agents
                 foreach (var page in results)
                 {
                     var text = await CrawlPageTextAsync(page.Url);
+                    if(text.Length > int.Parse(maxContentLength))
+                        text = text.Substring(0, int.Parse(maxContentLength));
+                    
                     pages.Add(new Dictionary<string, string> { { "url", page.Url }, { "text", text } });
                 }
-                result = JsonSerializer.Serialize(pages);
+                result = JsonSerializer.Serialize(pages, new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
             }
             else // default: snippetTexts
             {
-                result = JsonSerializer.Serialize(results.Select(r => r.Snippet).ToList());
+                result = JsonSerializer.Serialize(results.Select(r => r.Snippet).ToList(), new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
             }
 
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "Execute Query String Result", result);
@@ -99,8 +107,8 @@ namespace AiCoreApi.SemanticKernel.Agents
         {
             try
             {
-                var client = _httpClientFactory.CreateClient("NoRetryClient");
-                var html = await client.GetStringAsync(url);
+                var client = _httpClientFactory.CreateClient(HttpClients.NoRetryClient);
+                var html = await client.GetCompressedStringAsync(url);
                 var doc = new HtmlDocument();
                 doc.LoadHtml(html);
 
@@ -141,7 +149,7 @@ namespace AiCoreApi.SemanticKernel.Agents
                 httpRequestMessage.Headers.Add("Ocp-Apim-Subscription-Key", apiKey);
             else
                 throw new InvalidOperationException("Bing API key is not set.");
-            using var httpClient = _httpClientFactory.CreateClient("RetryClient");
+            var httpClient = _httpClientFactory.CreateClient(HttpClients.RetryClient);
             return await httpClient.SendAsync(httpRequestMessage, cancellationToken).ConfigureAwait(false);
         }
 
@@ -155,6 +163,7 @@ namespace AiCoreApi.SemanticKernel.Agents
 
     public interface IBingSearchAgent
     {
+        Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters);
         Task AddAgent(AgentModel agent, Kernel kernel, List<string> pluginsInstructions);
     }
 }

@@ -13,6 +13,7 @@ namespace AiCoreApi.Common
 
         public static AsyncLocal<int?> AsyncScheduledLoginId = new();
         private int? _loginId;
+        private string? _loginName;
         private List<TagModel>? _tags;
 
         public UserContextAccessor(IHttpContextAccessor httpContextAccessor, ILoginProcessor loginProcessor)
@@ -24,8 +25,19 @@ namespace AiCoreApi.Common
         public async Task<int?> GetLoginIdAsync()
         {
             if (!_loginId.HasValue)
+            {
                 await LoadUserData();
+            }
             return _loginId;
+        }
+
+        public async Task<string> GetLoginNameAsync()
+        {
+            if (string.IsNullOrEmpty(_loginName))
+            {
+                await LoadUserData();
+            }
+            return _loginName ?? "Unknown";
         }
 
         public async Task<List<TagModel>> GetTagsAsync()
@@ -38,6 +50,11 @@ namespace AiCoreApi.Common
         public void SetLoginId(int? loginId)
         {
             _loginId = loginId;
+        }
+
+        public void SetTags(List<TagModel> tags)
+        {
+            _tags = tags;
         }
 
         private readonly Dictionary<string, bool> _roles = new();
@@ -55,11 +72,14 @@ namespace AiCoreApi.Common
             if (_httpContextAccessor.HttpContext.User.Identity is not ClaimsIdentity identity)
                 return;
             var claims = identity.Claims.ToDictionary(key => key.Type, value => value.Value);
-            var login = claims[ClaimTypes.NameIdentifier];
+            claims.TryGetValue(ClaimTypes.NameIdentifier, out var login);
+            _loginName = login;
+
             var loginType = claims.TryGetValue(IdTokenClaims.LoginType, out var loginTypeClaimValue)
                 ? Enum.Parse<LoginTypeEnum>(loginTypeClaimValue)
                 : LoginTypeEnum.Password;
-
+            if (login == null)
+                return;
             var userData = await _loginProcessor.GetByLogin(login, loginType);
             if(userData == null)
                 return;

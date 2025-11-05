@@ -10,6 +10,7 @@ using System.Text.RegularExpressions;
 using AiCoreApi.Models.DbModels;
 using AiCoreApi.Common.Extensions;
 using AiCoreApi.Common.SsoSources;
+using AiCoreApi.Common.Monitoring;
 
 namespace AiCoreApi.Services.ControllersServices
 {
@@ -24,6 +25,7 @@ namespace AiCoreApi.Services.ControllersServices
         private readonly IRbacRoleSyncProcessor _rbacRoleSyncProcessor;
         private readonly ILogger<ConnectService> _logger;
         private readonly ExtendedConfig _config;
+        private readonly MonitoringConfig _monitoringConfig;
 
         public ConnectService(
             ILoginProcessor loginProcessor,
@@ -34,7 +36,8 @@ namespace AiCoreApi.Services.ControllersServices
             IRbacGroupSyncProcessor rbacGroupSyncProcessor,
             IRbacRoleSyncProcessor rbacRoleSyncProcessor,
             ILogger<ConnectService> logger,
-            ExtendedConfig config)
+            ExtendedConfig config,
+            MonitoringConfig monitoringConfig)
         {
             _loginProcessor = loginProcessor;
             _loginHistoryProcessor = loginHistoryProcessor;
@@ -45,6 +48,7 @@ namespace AiCoreApi.Services.ControllersServices
             _rbacRoleSyncProcessor = rbacRoleSyncProcessor;
             _logger = logger;
             _config = config;
+            _monitoringConfig = monitoringConfig;
         }
 
         public async Task<string?> GetCodeByCredentials(string loginName, string password, bool isOfflineMode, string codeChallenge, bool isPermanentToken)
@@ -64,7 +68,7 @@ namespace AiCoreApi.Services.ControllersServices
                     ? DateTime.UtcNow.AddDays(_config.PermanentTokenExpirationTimeDays)
                     : DateTime.UtcNow.AddMinutes(_config.TokenExpirationTimeMinutes)
             };
-            _loginHistoryProcessor.Add(loginHistory);
+            await _loginHistoryProcessor.Add(loginHistory);
             return loginHistory.Code;
         }
 
@@ -88,8 +92,10 @@ namespace AiCoreApi.Services.ControllersServices
                 var clientSsoList = (await _clientSsoProcessor
                     .List())
                     .Where(sso => 
-                        sso.LoginType == LoginTypeEnum.SsoGoogle && 
-                        sso.Settings[GoogleSso.Parameters.Domain] == userDomain &&
+                        sso.LoginType == LoginTypeEnum.SsoGoogle &&
+                        (!sso.Settings.ContainsKey(GoogleSso.Parameters.Domain)
+                            || string.IsNullOrEmpty(sso.Settings[GoogleSso.Parameters.Domain])
+                            || sso.Settings[GoogleSso.Parameters.Domain] == userDomain) &&
                         (
                             !sso.Settings.ContainsKey(GoogleSso.Parameters.EmailRegex) ||
                             string.IsNullOrWhiteSpace(sso.Settings[GoogleSso.Parameters.EmailRegex]) ||
@@ -113,7 +119,7 @@ namespace AiCoreApi.Services.ControllersServices
                     IsEnabled = true,
                     Created = DateTime.UtcNow,
                     CreatedBy = "system",
-                    TokensLimit = 0,
+                    TokensLimit = GetDailyTokensLimit(clientSsoList, GoogleSso.Parameters.DailyTokenLimit),
                     Groups = groups
                 });
             }
@@ -132,36 +138,26 @@ namespace AiCoreApi.Services.ControllersServices
                     ? DateTime.UtcNow.AddDays(_config.PermanentTokenExpirationTimeDays)
                     : DateTime.UtcNow.AddMinutes(_config.TokenExpirationTimeMinutes)
             };
-            _loginHistoryProcessor.Add(loginHistory);
+            await _loginHistoryProcessor.Add(loginHistory);
             return loginHistory.Code;
         }
 
         public async Task<string> GetMicrosoftCodeBySsoId(ExtendedTokenModel extendedTokenModel, bool isOfflineMode, LoginProcessViewModel loginProcessViewModel)
         {
             var login = await _loginProcessor.GetByLogin(extendedTokenModel.Email, LoginTypeEnum.SsoMicrosoft);
-            var userGroups = await _microsoftSso.GetUserGroups(extendedTokenModel);
-            // If the user is not found, check if the user is in the allowed domain & group and create a new login
+
+            var accessValidation = await ValidateMicrosoftSsoAccess(extendedTokenModel);
+            if (!accessValidation.IsValid)
+            {
+                return accessValidation.ErrorMessage!;
+            }
+
             if (login == null)
             {
-                var userDomain = extendedTokenModel.Email.Split('@')[1].ToLower();
-                var clientSsoList = (await _clientSsoProcessor
-                    .List())
-                    .Where(sso =>
-                        sso.LoginType == LoginTypeEnum.SsoMicrosoft
-                        && sso.Settings[MicrosoftSso.Parameters.Domain] == userDomain
-                        && (!sso.Settings.ContainsKey(MicrosoftSso.Parameters.Group)
-                            || string.IsNullOrWhiteSpace(sso.Settings[MicrosoftSso.Parameters.Group])
-                            || userGroups.Contains(sso.Settings[MicrosoftSso.Parameters.Group])))
-                    .ToList();
+                var validConfigs = accessValidation.ValidConfigs;
+                var groups = validConfigs.SelectMany(e => e.Groups).DistinctBy(e => e.GroupId).ToList();
+                var autoAdmin = validConfigs.Any(sso => sso.Settings.ContainsKey(MicrosoftSso.Parameters.AutoAdmin) && sso.Settings[MicrosoftSso.Parameters.AutoAdmin] == "True");
 
-                // If the user is not in the allowed domain & group, return null
-                if (clientSsoList.Count == 0)
-                    return "Error: User not in allowed domain or group. Or Add Registration permissions for domain/group are not set.";
-
-                // Get all attached groups
-
-                var groups = clientSsoList.SelectMany(e => e.Groups).DistinctBy(e => e.GroupId).ToList();
-                var autoAdmin = clientSsoList.Any(sso => sso.Settings.ContainsKey(MicrosoftSso.Parameters.AutoAdmin) && sso.Settings[MicrosoftSso.Parameters.AutoAdmin] == "True");
                 login = await _loginProcessor.Add(new LoginModel
                 {
                     Login = extendedTokenModel.Email,
@@ -172,12 +168,12 @@ namespace AiCoreApi.Services.ControllersServices
                     IsEnabled = true,
                     Created = DateTime.UtcNow,
                     CreatedBy = "system",
-                    TokensLimit = 0,
+                    TokensLimit = GetDailyTokensLimit(validConfigs, MicrosoftSso.Parameters.DailyTokenLimit),
                     Groups = groups
                 });
             }
 
-            await SyncRbacUserGroups(extendedTokenModel.Email, userGroups);
+            await SyncRbacUserGroups(extendedTokenModel.Email, accessValidation.UserGroups);
             await SyncRbacUserRoles(extendedTokenModel);
 
             if (!login.IsEnabled)
@@ -194,8 +190,19 @@ namespace AiCoreApi.Services.ControllersServices
                     ? DateTime.UtcNow.AddDays(_config.PermanentTokenExpirationTimeDays)
                     : DateTime.UtcNow.AddMinutes(_config.TokenExpirationTimeMinutes)
             };
-            _loginHistoryProcessor.Add(loginHistory);
+            await _loginHistoryProcessor.Add(loginHistory);
             return loginHistory.Code;
+        }
+
+        private static int GetDailyTokensLimit(List<ClientSsoModel> clientSsoList, string key)
+        {
+            var dailyTokenLimitSetting = clientSsoList.FirstOrDefault(sso => sso.Settings.ContainsKey(key))?.Settings[key];
+            int dailyTokenLimit = 0;
+            if (!string.IsNullOrEmpty(dailyTokenLimitSetting) && int.TryParse(dailyTokenLimitSetting, out var parsedDailyTokenLimit))
+            {
+                dailyTokenLimit = parsedDailyTokenLimit;
+            }
+            return dailyTokenLimit;
         }
 
         private async Task SyncRbacUserGroups(string email, List<string> userRbacGroups)
@@ -281,7 +288,7 @@ namespace AiCoreApi.Services.ControllersServices
 
         public async Task<TokenModel?> GetByCode(string code, string codeVerifier)
         {
-            var loginHistory = _loginHistoryProcessor.GetByCode(code);
+            var loginHistory = await _loginHistoryProcessor.GetByCode(code);
             if (loginHistory == null)
                 return null;
 
@@ -293,7 +300,7 @@ namespace AiCoreApi.Services.ControllersServices
 
         public async Task<TokenModel?> GetByRefreshToken(string refreshToken)
         {
-            var loginHistory = _loginHistoryProcessor.GetByRefreshToken(refreshToken);
+            var loginHistory = await _loginHistoryProcessor.GetByRefreshToken(refreshToken);
             if (loginHistory == null)
                 return null;
             return await GetTokenModel(loginHistory);
@@ -320,7 +327,7 @@ namespace AiCoreApi.Services.ControllersServices
             loginHistory.ValidUntilTime = isPermanentToken
                 ? DateTime.UtcNow.AddDays(_config.PermanentTokenExpirationTimeDays)
                 : DateTime.UtcNow.AddMinutes(_config.TokenExpirationTimeMinutes);
-            _loginHistoryProcessor.Update(loginHistory);
+            await _loginHistoryProcessor.Update(loginHistory);
 
             var login = await _loginProcessor.GetById(loginHistory.LoginId);
 
@@ -328,7 +335,7 @@ namespace AiCoreApi.Services.ControllersServices
             var accessToken = CreateAccessToken(login, now);
             var idToken = CreateIdToken(login, now, loginHistory, accessToken);
 
-            if (_config.LogLoginLogout)
+            if (_monitoringConfig.LogLoginLogout)
                 _logger.LogCritical("[{DateTime}][User Login] Login: {Login}, Session id: {sessionId}", DateTime.UtcNow.ToString("g"), loginHistory.Login, loginHistory.LoginHistoryId);
 
             return new TokenModel
@@ -387,7 +394,7 @@ namespace AiCoreApi.Services.ControllersServices
                 return null;
             var login = await _loginProcessor.GetByLogin(loginName, loginType);
 
-            if (_config.LogAccessTokenCheck)
+            if (_monitoringConfig.LogAccessTokenCheck)
                 _logger.LogCritical("[{DateTime}]Access Token Check] Login: {Login}", DateTime.UtcNow.ToString("g"), loginName);
             return login;
         }
@@ -418,18 +425,83 @@ namespace AiCoreApi.Services.ControllersServices
             return idToken;
         }
 
-        public void Logout(string idToken)
+        public async Task Logout(string idToken)
         {
             var jsonToken = new JwtSecurityTokenHandler().ReadToken(idToken) as JwtSecurityToken;
             var sessionId = Convert.ToInt32(jsonToken?.Payload[IdTokenClaims.SessionId].ToString());
-            var loginHistory = _loginHistoryProcessor.GetBySessionId(sessionId);
+            var loginHistory = await _loginHistoryProcessor.GetBySessionId(sessionId);
             if (loginHistory == null)
                 return;
             loginHistory.ValidUntilTime = DateTime.UtcNow;
-            _loginHistoryProcessor.Update(loginHistory);
-            if(_config.LogLoginLogout)
+            await _loginHistoryProcessor.Update(loginHistory);
+            if(_monitoringConfig.LogLoginLogout)
                 _logger.LogCritical("[{DateTime}][User Logout] Login: {Login}, Session id: {sessionId}", DateTime.UtcNow.ToString("g"), loginHistory.Login, sessionId);
         }
+
+        private async Task<SsoAccessValidationResult> ValidateMicrosoftSsoAccess(ExtendedTokenModel token)
+        {
+            var allSso = (await _clientSsoProcessor.List())
+                .Where(sso => sso.LoginType == LoginTypeEnum.SsoMicrosoft)
+                .ToList();
+
+            if (allSso.Count == 0)
+            {
+                return new SsoAccessValidationResult { IsValid = true, ValidConfigs = [], UserGroups = [] };
+            }
+
+            var userDomain = token.Email.Split('@')[1].ToLowerInvariant();
+
+            var domainConfigs = allSso
+                .Where(sso => sso.Settings.TryGetValue(MicrosoftSso.Parameters.Domain, out var d) &&
+                              !string.IsNullOrWhiteSpace(d) &&
+                              d.Equals(userDomain, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (domainConfigs.Count == 0)
+            {
+                var global = allSso
+                    .Where(sso => !sso.Settings.ContainsKey(MicrosoftSso.Parameters.Domain) ||
+                                  string.IsNullOrWhiteSpace(sso.Settings[MicrosoftSso.Parameters.Domain]))
+                    .ToList();
+
+                return global.Count > 0
+                    ? new SsoAccessValidationResult { IsValid = true, ValidConfigs = global, UserGroups = [] }
+                    : new SsoAccessValidationResult { IsValid = false, ErrorMessage = "Error: User domain is not allowed for Microsoft SSO." };
+            }
+
+            var requiresGroups = domainConfigs.Any(sso =>
+                sso.Settings.TryGetValue(MicrosoftSso.Parameters.Group, out var g) && !string.IsNullOrWhiteSpace(g));
+
+            var userGroups = requiresGroups ? await _microsoftSso.GetUserGroups(token) : [];
+
+            if (requiresGroups && userGroups.Count == 0)
+            {
+                return new SsoAccessValidationResult
+                {
+                    IsValid = false,
+                    ErrorMessage = "Error: Unable to retrieve user groups for domain configuration."
+                };
+            }
+
+            var validConfigs = domainConfigs
+                .Where(sso => !sso.Settings.TryGetValue(MicrosoftSso.Parameters.Group, out var g) ||
+                              string.IsNullOrWhiteSpace(g) ||
+                              userGroups.Contains(g))
+                .ToList();
+
+            return validConfigs.Count > 0
+                ? new SsoAccessValidationResult { IsValid = true, ValidConfigs = validConfigs, UserGroups = userGroups }
+                : new SsoAccessValidationResult { IsValid = false, ErrorMessage = "Error: User is not a member of any required groups for Microsoft SSO access." };
+        }
+
+    }
+
+    public class SsoAccessValidationResult
+    {
+        public bool IsValid { get; set; }
+        public List<ClientSsoModel> ValidConfigs { get; set; } = [];
+        public List<string> UserGroups { get; set; } = [];
+        public string? ErrorMessage { get; set; }
     }
 
     public interface IConnectService
@@ -439,6 +511,6 @@ namespace AiCoreApi.Services.ControllersServices
         Task<TokenModel?> GetByCode(string code, string codeVerifier);
         Task<TokenModel?> GetByRefreshToken(string refreshToken);
         Task<LoginModel?> CheckAccessToken(string accessToken);
-        void Logout(string idToken);
+        Task Logout(string idToken);
     }
 }

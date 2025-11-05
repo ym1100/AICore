@@ -8,23 +8,21 @@ namespace AiCoreApi.Data.Processors
 {
     public class DebugLogProcessor : IDebugLogProcessor
     {
-        private readonly Db _db;
+        private readonly IDbContextFactory<Db> _dbFactory;
         private readonly ExtendedConfig _extendedConfig;
 
         public DebugLogProcessor(
-            Db db, 
+            IDbContextFactory<Db> dbFactory,
             ExtendedConfig extendedConfig)
         {
-            _db = db;
+            _dbFactory = dbFactory;
             _extendedConfig = extendedConfig;
         }
 
         public async Task<List<DebugLogModel>> List(DebugLogFilterModel filter, int workspaceId)
         {
-            var result = _db.DebugLog.AsNoTracking()
-                .OrderByDescending(item => item.DebugLogId)
-                .Skip(filter.Skip)
-                .Take(filter.Take);
+            await using var db = await _dbFactory.CreateDbContextAsync();
+            var result = db.DebugLog.AsNoTracking();
             if (!string.IsNullOrEmpty(filter.Login))
                 result = result.Where(item => item.Login.Contains(filter.Login));
             if (!string.IsNullOrEmpty(filter.Result))
@@ -36,14 +34,31 @@ namespace AiCoreApi.Data.Processors
             if (workspaceId != 0)
                 result = result.Where(item => item.WorkspaceId == workspaceId);
             else
-                result = result.Where(item => item.WorkspaceId == null);
+                result = result.Where(item => item.WorkspaceId == null || item.WorkspaceId == 0);
+
             return await result
+                .OrderByDescending(item => item.DebugLogId)
+                .Skip(filter.Skip)
+                .Take(filter.Take)
+                .Select(item => new DebugLogModel
+                {
+                    DebugLogId = item.DebugLogId,
+                    Login = item.Login,
+                    Date = item.Date,
+                    Prompt = item.Prompt,
+                    Result = item.Result,
+                    Files = item.Files,
+                    SpentTokens = item.SpentTokens,
+                    WorkspaceId = item.WorkspaceId,
+                    DebugMessages = item.DebugMessages == null ? null : new List<DebugMessage>()
+                })
                 .ToListAsync();
         }
 
         public async Task<int> PagesCount(DebugLogFilterModel filter, int workspaceId)
         {
-            var result = _db.DebugLog.AsNoTracking();
+            await using var db = await _dbFactory.CreateDbContextAsync();
+            var result = db.DebugLog.AsNoTracking();
             if (!string.IsNullOrEmpty(filter.Login))
                 result = result.Where(item => item.Login.Contains(filter.Login));
             if (!string.IsNullOrEmpty(filter.Result))
@@ -55,13 +70,14 @@ namespace AiCoreApi.Data.Processors
             if (workspaceId != 0)
                 result = result.Where(item => item.WorkspaceId == workspaceId);
             else
-                result = result.Where(item => item.WorkspaceId == null);
+                result = result.Where(item => item.WorkspaceId == null || item.WorkspaceId == 0);
             var itemsCount = await result.CountAsync();
             return itemsCount % filter.Take == 0 ? itemsCount / filter.Take : itemsCount / filter.Take + 1;
         }
 
         public async Task<DebugLogModel> Set(DebugLogModel debugLogModel, int workspaceId)
         {
+            await using var db = await _dbFactory.CreateDbContextAsync();
             DebugLogModel? debugLogValue;
             if (debugLogModel.DebugLogId == 0)
             {
@@ -76,11 +92,11 @@ namespace AiCoreApi.Data.Processors
                     SpentTokens = debugLogModel.SpentTokens,
                     WorkspaceId = workspaceId,
                 };
-                await _db.DebugLog.AddAsync(debugLogValue);
+                await db.DebugLog.AddAsync(debugLogValue);
             }
             else
             {
-                debugLogValue = await _db.DebugLog.FirstAsync(item => item.DebugLogId == debugLogModel.DebugLogId);
+                debugLogValue = await db.DebugLog.FirstAsync(item => item.DebugLogId == debugLogModel.DebugLogId);
                 debugLogValue.Login = debugLogModel.Login;
                 debugLogValue.Date = debugLogModel.Date;
                 debugLogValue.Prompt = debugLogModel.Prompt;
@@ -88,10 +104,10 @@ namespace AiCoreApi.Data.Processors
                 debugLogValue.DebugMessages = debugLogModel.DebugMessages;
                 debugLogValue.Files = debugLogModel.Files;
                 debugLogValue.SpentTokens = debugLogModel.SpentTokens;
-                _db.DebugLog.Update(debugLogValue);
+                db.DebugLog.Update(debugLogValue);
             }
 
-            await _db.SaveChangesAsync();
+            await db.SaveChangesAsync();
             return debugLogValue;
         }
 
@@ -114,7 +130,8 @@ namespace AiCoreApi.Data.Processors
                         Sender = x.Sender,
                         DateTime = x.DateTime,
                         Title = x.Title,
-                        Details = x.Details
+                        Details = x.Details,
+                        Level = x.Level
                     }).ToList()
                 }, workspaceId);
             }
@@ -122,11 +139,20 @@ namespace AiCoreApi.Data.Processors
 
         public async Task Remove(DateTime dateLimit)
         {
-            var oldLogs = await _db.DebugLog.FirstOrDefaultAsync(item => item.Date < dateLimit);
+            await using var db = await _dbFactory.CreateDbContextAsync();
+            var oldLogs = await db.DebugLog.FirstOrDefaultAsync(item => item.Date < dateLimit);
             if (oldLogs == null)
                 return;
-            _db.DebugLog.Remove(oldLogs);
-            await _db.SaveChangesAsync();
+            db.DebugLog.Remove(oldLogs);
+            await db.SaveChangesAsync();
+        }
+
+        public async Task<List<DebugMessage>?> GetDebugMessages(int debugLogId)
+        {
+            await using var db = await _dbFactory.CreateDbContextAsync();
+            var debugLog = await db.DebugLog.AsNoTracking()
+                .FirstOrDefaultAsync(item => item.DebugLogId == debugLogId);
+            return debugLog?.DebugMessages;
         }
 
     }
@@ -138,5 +164,6 @@ namespace AiCoreApi.Data.Processors
         Task<DebugLogModel> Set(DebugLogModel debugLogModel, int workspaceId);
         Task Add(string? login, string? prompt, MessageDialogViewModel messageDialog, int workspaceId);
         Task Remove(DateTime dateLimit);
+        Task<List<DebugMessage>?> GetDebugMessages(int debugLogId);
     }
 }

@@ -6,15 +6,21 @@ namespace AiCoreApi.Services.IngestionServices
     {
         private readonly IDataIngestionService _ingestionService;
         private readonly IDataRemovalService _removalService;
+        private readonly IFeedbackService _feedbackService;
+        private readonly IEvaluateService _evaluateService;
         private readonly ITagService _tagService;
 
         public IngestionDataServiceFactory(
             IDataIngestionService ingestionService, 
             IDataRemovalService removalService, 
+            IFeedbackService feedbackService,
+            IEvaluateService evaluateService,
             ITagService tagService)
         {
             _ingestionService = ingestionService;
             _removalService = removalService;
+            _feedbackService = feedbackService;
+            _evaluateService = evaluateService;
             _tagService = tagService;
         }
 
@@ -22,6 +28,10 @@ namespace AiCoreApi.Services.IngestionServices
         {
             switch (task.Type)
             {
+                case TaskType.Feedback:
+                    return _feedbackService;
+                case TaskType.Evaluate:
+                    return _evaluateService;
                 case TaskType.DataSync:
                     return _ingestionService;
                 case TaskType.Remove:
@@ -36,7 +46,7 @@ namespace AiCoreApi.Services.IngestionServices
 
     public interface IIngestionDataService
     {
-        Task Process(int ingestionId, int taskId);
+        Task Process(int ingestionId, int taskId, string payload);
     }
 
     public interface IIngestionDataServiceFactory

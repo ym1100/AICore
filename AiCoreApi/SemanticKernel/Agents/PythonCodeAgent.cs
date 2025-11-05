@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using Microsoft.SemanticKernel;
 using AiCoreApi.Models.DbModels;
-using System.Web;
 using AiCoreApi.Common;
 using Python.Runtime;
 using System.Text.RegularExpressions;
@@ -32,21 +31,21 @@ namespace AiCoreApi.SemanticKernel.Agents
             public const string PythonCode = "pythonCode";
         }
 
-        private readonly IPlannerHelpers _plannerHelpers;
+        private readonly IAgentExecutor _agentExecutor;
         private readonly RequestAccessor _requestAccessor;
         private readonly ResponseAccessor _responseAccessor;
         private readonly ICacheAccessor _cacheAccessor;
         private readonly ILogger<PythonCodeAgent> _logger;
 
         public PythonCodeAgent(
-            IPlannerHelpers plannerHelpers,
+            IBaseAgentHelper baseAgentHelper,
+            IAgentExecutor agentExecutor,
             RequestAccessor requestAccessor,
             ResponseAccessor responseAccessor,
-            ICacheAccessor cacheAccessor, 
-            ExtendedConfig extendedConfig,
-            ILogger<PythonCodeAgent> logger) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ICacheAccessor cacheAccessor,
+            ILogger<PythonCodeAgent> logger) : base(baseAgentHelper, logger)
         {
-            _plannerHelpers = plannerHelpers;
+            _agentExecutor = agentExecutor;
             _requestAccessor = requestAccessor;
             _responseAccessor = responseAccessor;
             _cacheAccessor = cacheAccessor;
@@ -58,11 +57,10 @@ namespace AiCoreApi.SemanticKernel.Agents
 
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
-            var pythonCode = ApplyParameters(agent.Content[AgentContentParameters.PythonCode].Value, parameters);
-            pythonCode = ApplyParameters(pythonCode, new Dictionary<string, string>
+            var pythonCode = await GetParameterValueAsync(AgentContentParameters.PythonCode);
+            pythonCode = await ApplyParametersAsync(pythonCode, new Dictionary<string, string>
             {
                 {AgentPromptPlaceholders.HasFilesPlaceholder, _requestAccessor.MessageDialog.Messages.Last().HasFiles().ToString()},
                 {AgentPromptPlaceholders.FilesDataPlaceholder, _requestAccessor.MessageDialog.Messages.Last().GetFileContents()},
@@ -176,7 +174,41 @@ namespace AiCoreApi.SemanticKernel.Agents
             }
         }
 
-        private void LogCritical(string text) => _logger.LogCritical(text);
+
+        public string Validate(string pythonCode)
+        {
+            try
+            {
+                var base64Code = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(pythonCode));
+                using (Py.GIL())
+                {
+                    using (PyModule scope = Py.CreateScope())
+                    {
+                        var validationCode = $@"
+import ast, base64
+try:
+    decoded_code = base64.b64decode('{base64Code}').decode('utf-8')
+    ast.parse(decoded_code)
+    result = ''
+except SyntaxError as e:
+    result = f'SyntaxError: {{e.msg}} at line {{e.lineno}}, column {{e.offset}}'
+except Exception as e:
+    result = f'ValidationError: {{type(e).__name__}}: {{e}}'
+";
+                        scope.Exec(validationCode);
+                        return scope.Get("result").ToString();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                return $"ValidationHostError: {ex.Message}";
+            }
+        }
+
+
+
+    private void LogCritical(string text) => _logger.LogCritical(text);
         private void LogError(string text) => _logger.LogError(text);
         private void LogWarning(string text) => _logger.LogWarning(text);
         private void LogDebug(string text) => _logger.LogDebug(text);
@@ -185,10 +217,9 @@ namespace AiCoreApi.SemanticKernel.Agents
 
         private string ExecuteAgent(string agentName, string[] parameters = null)
         {
-            _plannerHelpers.PythonCodeAgent = this;
             try
             {
-                return _plannerHelpers.ExecuteAgent(agentName, parameters.ToList()).GetAwaiter().GetResult();
+                return _agentExecutor.ExecuteAsync(agentName, parameters.ToList()).GetAwaiter().GetResult();
             }
             catch (Exception e)
             {
@@ -203,5 +234,6 @@ namespace AiCoreApi.SemanticKernel.Agents
     {
         Task AddAgent(AgentModel agent, Kernel kernel, List<string> pluginsInstructions);
         Task<string> DoCallWrapper(AgentModel agent, Dictionary<string, string> parameters);
+        string Validate(string pythonCode);
     }
 }

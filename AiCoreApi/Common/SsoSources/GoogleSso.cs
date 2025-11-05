@@ -29,6 +29,7 @@ namespace AiCoreApi.Common.SsoSources
             public const string Domain = "Domain";
             public const string AutoAdmin = "AutoAdmin";
             public const string EmailRegex = "EmailRegex";
+            public const string DailyTokenLimit = "DailyTokenLimit";
         }
 
         private const string CodeChallenge = "ThisIsntRandomButItNeedsToBe43CharactersLong";
@@ -39,7 +40,7 @@ namespace AiCoreApi.Common.SsoSources
 
         public async Task<ExtendedTokenModel> GetAccessTokenByCodeAsync(string code)
         {
-            using var httpClient = GetHttpClient();
+            var httpClient = GetHttpClient();
             var body = $"client_id={_extendedConfig.GoogleClientId}"
                + $"&scope={Scope}"
                + $"&code={code}"
@@ -86,7 +87,7 @@ namespace AiCoreApi.Common.SsoSources
             return url + parameters;
         }
 
-        private HttpClient GetHttpClient() => _httpClientFactory.CreateClient("RetryClient");
+        private HttpClient GetHttpClient() => _httpClientFactory.CreateClient(HttpClients.RetryClient);
     }
 
     public interface IGoogleSso

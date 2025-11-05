@@ -4,7 +4,9 @@ using AiCoreApi.Common;
 using HtmlAgilityPack;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Web;
+using AiCoreApi.Common.Extensions;
+using System.Text.Encodings.Web;
+using Microsoft.Playwright;
 
 namespace AiCoreApi.SemanticKernel.Agents
 {
@@ -18,95 +20,134 @@ namespace AiCoreApi.SemanticKernel.Agents
             public const string CustomHeaders = "customHeaders";
             public const string CrawlDepth = "crawlDepth";
             public const string CrawlUrlRegex = "crawlUrlRegex";
+            public const string UserAgent = "userAgent";
             public const string MaxUrlsCount = "maxUrlsCount";
+            public const string Engine = "engine";
+            public const string WaitTimeout = "waitTimeout";
         }
 
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly ResponseAccessor _responseAccessor;
+        private readonly ExtendedConfig _extendedConfig;
 
         public WebCrawlerAgent(
+            IBaseAgentHelper baseAgentHelper,
             ILogger<WebCrawlerAgent> logger,
             ExtendedConfig extendedConfig,
             IHttpClientFactory httpClientFactory,
-            ResponseAccessor responseAccessor,
-            RequestAccessor requestAccessor) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ResponseAccessor responseAccessor) : base(baseAgentHelper, logger)
         {
             _httpClientFactory = httpClientFactory;
             _responseAccessor = responseAccessor;
+            _extendedConfig = extendedConfig;
         }
 
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
-            var startUrl = ApplyParameters(agent.Content[AgentContentParameters.Url].Value, parameters);
-            var crawlDepth = GetCrawlDepth(agent, parameters);
-            var crawlRegex = GetCrawlRegex(agent, parameters);
-            var maxUrls = GetMaxUrlsCount(agent, parameters);
+            var startUrl = await GetParameterValueAsync(AgentContentParameters.Url);
+            var crawlDepth = Convert.ToInt32(await GetParameterValueAsync(AgentContentParameters.CrawlDepth, "1"));
+            var crawlRegex = await GetCrawlRegex(agent);
+            var maxUrls = Convert.ToInt32(await GetParameterValueAsync(AgentContentParameters.MaxUrlsCount, "1"));
+            var userAgent = await GetParameterValueAsync(AgentContentParameters.UserAgent);
+            var engine = await GetParameterValueAsync(AgentContentParameters.Engine, "html");
+            var waitTimeout = Convert.ToInt32(await GetParameterValueAsync(AgentContentParameters.WaitTimeout, "10000"));
+
 
             var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var allResults = new List<Dictionary<string, string>>();
 
+            IBrowser? playwrightBrowser = null;
+            IBrowserContext? playwrightContext = null;
+            IPage? sharedPage = null;
+
+            if (engine == "playwright")
+            {
+                PlaywrightInstall.EnsureInstalled();
+                var playwright = await Playwright.CreateAsync();
+                playwrightBrowser = await playwright.Chromium.LaunchAsync(new() { Headless = true });
+
+                playwrightContext = await playwrightBrowser.NewContextAsync(new BrowserNewContextOptions
+                {
+                    UserAgent = string.IsNullOrWhiteSpace(userAgent)
+                        ? "Mozilla/5.0 (compatible; WebCrawlerAgent/1.0)"
+                        : userAgent,
+                    Proxy = string.IsNullOrEmpty(_extendedConfig.Proxy)
+                        ? null
+                        : new Proxy { Server = _extendedConfig.Proxy },
+                    IgnoreHTTPSErrors = true,
+                });
+
+                sharedPage = await playwrightContext.NewPageAsync();
+            }
+
             async Task Crawl(string url, int depth, Regex? filter)
             {
-                url = url.TrimEnd(' ', '/', '#', '?');
-                if (depth < 1 || visited.Contains(url) || (maxUrls > 0 && visited.Count >= maxUrls)) return;
-                visited.Add(url);
-
-                var text = await GetPageTextAsync(url, agent, parameters);
-                if (!string.IsNullOrWhiteSpace(text))
+                try
                 {
-                    allResults.Add(new Dictionary<string, string>
-                    {
-                        { "url", url },
-                        { "text", text }
-                    });
-                }
+                    url = url.TrimEnd(' ', '/', '#', '?');
+                    if (depth < 1 || visited.Contains(url) || (maxUrls > 0 && visited.Count >= maxUrls)) return;
+                    visited.Add(url);
 
-                if (depth > 1)
-                {
-                    var links = await ExtractLinksAsync(url, agent, parameters);
-                    foreach (var link in links)
+                    var result = engine == "playwright"
+                        ? await GetPageContentAndLinksWithPlaywrightAsync(url, sharedPage!, waitTimeout)
+                        : await GetTextAndLinksWithHtmlAgilityPackAsync(url, userAgent);
+
+                    if (!string.IsNullOrWhiteSpace(result.text))
                     {
-                        if (!visited.Contains(link) && (filter == null || filter.IsMatch(link)))
+                        allResults.Add(new Dictionary<string, string>
                         {
-                            await Crawl(link, depth - 1, filter);
-                            if (maxUrls > 0 && visited.Count >= maxUrls) break;
+                            { "url", url },
+                            { "text", result.text }
+                        });
+                    }
+
+                    if (depth > 1)
+                    {
+                        foreach (var link in result.links)
+                        {
+                            if (!visited.Contains(link) && (filter == null || filter.IsMatch(link)))
+                            {
+                                await Crawl(link, depth - 1, filter);
+                                if (maxUrls > 0 && visited.Count >= maxUrls) break;
+                            }
                         }
                     }
                 }
+                catch (Exception ex)
+                {
+                    _responseAccessor.AddDebugMessage(_debugMessageSenderName, "Error", $"Failed to crawl {url}, {ex.Message}");
+                }
             }
 
-            await Crawl(startUrl, crawlDepth, crawlRegex);
+            try
+            {
+                await Crawl(startUrl, crawlDepth, crawlRegex);
+            }
+            finally
+            {
+                if (sharedPage != null) await sharedPage.CloseAsync();
+                if (playwrightContext != null) await playwrightContext.CloseAsync();
+                if (playwrightBrowser != null) await playwrightBrowser.CloseAsync();
+            }
 
-            var json = JsonSerializer.Serialize(allResults, new JsonSerializerOptions { WriteIndented = false });
+            var json = JsonSerializer.Serialize(allResults, new JsonSerializerOptions
+            {
+                WriteIndented = false,
+                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+            });
+
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "Final Extracted JSON", json);
-
             return json;
         }
 
-        private int GetCrawlDepth(AgentModel agent, Dictionary<string, string> parameters)
-        {
-            if (agent.Content.TryGetValue(AgentContentParameters.CrawlDepth, out var depthVal)
-                && int.TryParse(ApplyParameters(depthVal.Value, parameters), out var depth))
-                return Math.Max(1, depth);
-            return 1;
-        }
 
-        private int GetMaxUrlsCount(AgentModel agent, Dictionary<string, string> parameters)
+        private async Task<Regex?> GetCrawlRegex(AgentModel agent)
         {
-            if (agent.Content.TryGetValue(AgentContentParameters.MaxUrlsCount, out var maxUrlsVal)
-                && int.TryParse(ApplyParameters(maxUrlsVal.Value, parameters), out var max))
-                return Math.Max(0, max);
-            return 0;
-        }
-
-        private Regex? GetCrawlRegex(AgentModel agent, Dictionary<string, string> parameters)
-        {
-            if (agent.Content.TryGetValue(AgentContentParameters.CrawlUrlRegex, out var regexValue))
+            if (agent.Content.TryGetValue(AgentContentParameters.CrawlUrlRegex, out _))
             {
-                var pattern = ApplyParameters(regexValue.Value, parameters).Trim();
+                var pattern = (await GetParameterValueAsync(AgentContentParameters.CrawlUrlRegex)).Trim();
                 if (!string.IsNullOrEmpty(pattern) && pattern != "1")
                 {
                     try
@@ -122,76 +163,14 @@ namespace AiCoreApi.SemanticKernel.Agents
             return null;
         }
 
-        private async Task<string> GetPageTextAsync(string url, AgentModel agent, Dictionary<string, string> parameters)
+        private async Task ApplyCustomHeaders(HttpClient client, string userAgent)
         {
-            using var client = _httpClientFactory.CreateClient("NoRetryClient");
-            ApplyCustomHeaders(client, agent, parameters);
+            if (!string.IsNullOrEmpty(userAgent))
+                client.DefaultRequestHeaders.Add("User-Agent", userAgent);
 
-            try
-            {
-                var html = await client.GetStringAsync(url);
-                var doc = new HtmlDocument();
-                doc.LoadHtml(html);
-
-                doc.DocumentNode.Descendants()
-                    .Where(n => n.Name == "script" || n.Name == "style")
-                    .ToList()
-                    .ForEach(n => n.Remove());
-
-                var text = HtmlEntity.DeEntitize(doc.DocumentNode.InnerText);
-                return string.Join("\n",
-                    text.Split('\n')
-                        .Select(l => l.Trim())
-                        .Where(l => !string.IsNullOrWhiteSpace(l)));
-            }
-            catch (Exception ex)
-            {
-                _responseAccessor.AddDebugMessage(_debugMessageSenderName, "Error", $"Failed to crawl {url}, {ex.Message}");
-                return string.Empty;
-            }
-        }
-
-        private async Task<List<string>> ExtractLinksAsync(string url, AgentModel agent, Dictionary<string, string> parameters)
-        {
-            using var client = _httpClientFactory.CreateClient("NoRetryClient");
-            ApplyCustomHeaders(client, agent, parameters);
-            var links = new List<string>();
-
-            try
-            {
-                var html = await client.GetStringAsync(url);
-                var doc = new HtmlDocument();
-                doc.LoadHtml(html);
-                var baseUri = new Uri(url);
-
-                var anchorTags = doc.DocumentNode.SelectNodes("//a[@href]");
-                if (anchorTags == null) return links;
-
-                foreach (var a in anchorTags)
-                {
-                    var href = a.GetAttributeValue("href", "");
-                    if (string.IsNullOrWhiteSpace(href)) continue;
-
-                    if (href.StartsWith("http"))
-                        links.Add(href);
-                    else
-                        links.Add(new Uri(baseUri, href).ToString());
-                }
-            }
-            catch (Exception ex)
-            {
-                _responseAccessor.AddDebugMessage(_debugMessageSenderName, "Error", $"Failed to extract links from {url}, {ex.Message}");
-            }
-
-            return links.Distinct().ToList();
-        }
-
-        private void ApplyCustomHeaders(HttpClient client, AgentModel agent, Dictionary<string, string> parameters)
-        {
-            if (!agent.Content.TryGetValue(AgentContentParameters.CustomHeaders, out var headerValue))
+            var decoded = await GetParameterValueAsync(AgentContentParameters.CustomHeaders);
+            if (string.IsNullOrWhiteSpace(decoded))
                 return;
-
-            var decoded = ApplyParameters(headerValue.Value, parameters);
             var parts = decoded.Split(';', StringSplitOptions.RemoveEmptyEntries);
 
             foreach (var part in parts)
@@ -204,6 +183,112 @@ namespace AiCoreApi.SemanticKernel.Agents
                     if (!client.DefaultRequestHeaders.Contains(name))
                         client.DefaultRequestHeaders.Add(name, value);
                 }
+            }
+        }
+
+        private async Task<(string text, List<string> links)> GetTextAndLinksWithHtmlAgilityPackAsync(
+            string url,
+            string userAgent)
+        {
+            var client = _httpClientFactory.CreateClient(HttpClients.NoRetryClient);
+            await ApplyCustomHeaders(client, userAgent);
+
+            var links = new List<string>();
+
+            try
+            {
+                var html = await client.GetCompressedStringAsync(url);
+                var doc = new HtmlDocument();
+                doc.LoadHtml(html);
+
+                doc.DocumentNode.Descendants()
+                    .Where(n => n.Name == "script" || n.Name == "style")
+                    .ToList()
+                    .ForEach(n => n.Remove());
+
+                var text = HtmlEntity.DeEntitize(doc.DocumentNode.InnerText);
+                var cleanedText = string.Join("\n",
+                    text.Split('\n').Select(l => l.Trim()).Where(l => !string.IsNullOrWhiteSpace(l)));
+
+                var baseUri = new Uri(url);
+                var anchorTags = doc.DocumentNode.SelectNodes("//a[@href]");
+                if (anchorTags != null)
+                {
+                    foreach (var a in anchorTags)
+                    {
+                        var href = a.GetAttributeValue("href", "");
+                        if (string.IsNullOrWhiteSpace(href)) continue;
+
+                        var fullUri = href.StartsWith("http")
+                            ? href
+                            : new Uri(baseUri, href).ToString();
+                        links.Add(fullUri);
+                    }
+                }
+
+                return (cleanedText, links.Distinct().ToList());
+            }
+            catch (Exception ex)
+            {
+                _responseAccessor.AddDebugMessage(_debugMessageSenderName, "Error", $"Failed to crawl {url}, {ex.Message}");
+                return (string.Empty, new List<string>());
+            }
+        }
+
+        private async Task<(string text, List<string> links)> GetPageContentAndLinksWithPlaywrightAsync(string url, IPage page, int waitTimeout)
+        {
+            try
+            {
+                await page.GotoAsync(url, new() { Timeout = waitTimeout });
+
+                var allText = new List<string>();
+                var allLinks = new HashSet<string>();
+                var baseUri = new Uri(url);
+
+                // Helper to process any frame (main or iframe)
+                async Task ProcessFrame(IFrame frame)
+                {
+                    var content = await frame.ContentAsync();
+                    var doc = new HtmlDocument();
+                    doc.LoadHtml(content);
+
+                    doc.DocumentNode.Descendants()
+                        .Where(n => n.Name == "script" || n.Name == "style")
+                        .ToList()
+                        .ForEach(n => n.Remove());
+
+                    var frameText = HtmlEntity.DeEntitize(doc.DocumentNode.InnerText);
+                    allText.AddRange(frameText
+                        .Split('\n')
+                        .Select(line => line.Trim())
+                        .Where(line => !string.IsNullOrWhiteSpace(line)));
+
+                    var elements = await frame.QuerySelectorAllAsync("a[href]");
+                    foreach (var element in elements)
+                    {
+                        var href = await element.GetAttributeAsync("href");
+                        if (string.IsNullOrWhiteSpace(href)) continue;
+
+                        var fullUri = Uri.TryCreate(href, UriKind.Absolute, out var abs)
+                            ? abs.ToString()
+                            : new Uri(baseUri, href).ToString();
+
+                        allLinks.Add(fullUri);
+                    }
+                }
+
+                // Process main page + all iframes
+                foreach (var frame in page.Frames)
+                {
+                    await ProcessFrame(frame);
+                }
+
+                return (string.Join("\n", allText), allLinks.ToList());
+            }
+            catch (Exception ex)
+            {
+                _responseAccessor.AddDebugMessage(_debugMessageSenderName, "Error", $"Playwright failed for {url}, {ex.Message}");
+                return (string.Empty, new List<string>());
             }
         }
     }

@@ -1,7 +1,6 @@
 using System.Text.Json;
 using Microsoft.SemanticKernel;
 using AiCoreApi.Models.DbModels;
-using System.Web;
 using AiCoreApi.Common;
 using AiCoreApi.Data.Processors;
 using Azure.Monitor.Query;
@@ -31,12 +30,12 @@ namespace AiCoreApi.SemanticKernel.Agents
         private readonly ResponseAccessor _responseAccessor;
 
         public AzureLogAnalyticsAgent(
+            IBaseAgentHelper baseAgentHelper,
             IConnectionProcessor connectionProcessor,
             IEntraTokenProvider entraTokenProvider,
             RequestAccessor requestAccessor,
             ResponseAccessor responseAccessor,
-            ExtendedConfig extendedConfig,
-            ILogger<SqlServerAgent> logger) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ILogger<SqlServerAgent> logger) : base(baseAgentHelper, logger)
         {
             _connectionProcessor = connectionProcessor;
             _entraTokenProvider = entraTokenProvider;
@@ -48,16 +47,15 @@ namespace AiCoreApi.SemanticKernel.Agents
             AgentModel agent,
             Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
             var connectionName = agent.Content[AgentContentParameters.ConnectionName].Value;
-            var query = ApplyParameters(agent.Content[AgentContentParameters.KqlQuery].Value, parameters);
+            var query = await GetParameterValueAsync(AgentContentParameters.KqlQuery);
             var timeRange = ReadQueryTimeRange(agent, parameters);
 
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Request", $"Time range: {timeRange}\r\n\r\nKQL query:\r\n{query}");
             var connections = await _connectionProcessor.List(_requestAccessor.WorkspaceId);
-            var connection = GetConnection(_requestAccessor, _responseAccessor, connections, ConnectionType.AzureLogAnalytics, _debugMessageSenderName, connectionName: connectionName);
+            var connection = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.AzureLogAnalytics, _debugMessageSenderName, connectionName: connectionName);
 
             var result = await QueryLogsAsync(query, timeRange, connection);
 

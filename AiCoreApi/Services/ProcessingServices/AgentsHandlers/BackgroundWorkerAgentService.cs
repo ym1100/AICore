@@ -1,4 +1,4 @@
-using System.Web;
+﻿using System.Web;
 using AiCoreApi.Common;
 using AiCoreApi.Common.Extensions;
 using AiCoreApi.Data.Processors;
@@ -16,7 +16,7 @@ namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
         private readonly IDebugLogProcessor _debugLogProcessor;
         private readonly ILoginProcessor _loginProcessor;
         private readonly ExtendedConfig _extendedConfig;
-        private readonly IServiceProvider _serviceProvider; 
+        private readonly IServiceScopeFactory _scopeFactory;
 
         public BackgroundWorkerAgentService(
             ISchedulerAgentTaskProcessor schedulerAgentTaskProcessor,
@@ -24,102 +24,134 @@ namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
             IDebugLogProcessor debugLogProcessor,
             ILoginProcessor loginProcessor,
             ExtendedConfig extendedConfig,
-            IServiceProvider serviceProvider)
+            IServiceScopeFactory scopeFactory)
         {
             _schedulerAgentTaskProcessor = schedulerAgentTaskProcessor;
             _agentsProcessor = agentsProcessor;
             _debugLogProcessor = debugLogProcessor;
             _loginProcessor = loginProcessor;
             _extendedConfig = extendedConfig;
-            _serviceProvider = serviceProvider;
+            _scopeFactory = scopeFactory;
         }
-
 
         public async Task ProcessTask()
         {
             var schedulerAgentTaskModel = await _schedulerAgentTaskProcessor.GetNext();
             while (schedulerAgentTaskModel != null)
             {
-                await using (var scope = _serviceProvider.CreateAsyncScope())
+                await using var scope = _scopeFactory.CreateAsyncScope();
+                var sp = scope.ServiceProvider;
+
+                var requestAccessor = sp.GetRequiredService<RequestAccessor>();
+                var responseAccessor = sp.GetRequiredService<ResponseAccessor>();
+                var userContextAccessor = sp.GetRequiredService<UserContextAccessor>();
+
+                var workspaceId = 0;
+                var result = string.Empty;
+                var parametersValues = new Dictionary<string, string>();
+
+                try
                 {
-                    try
+                    requestAccessor.SetRequestAccessor(schedulerAgentTaskModel.RequestAccessor);
+                    if (_extendedConfig.AllowDebugMode && _extendedConfig.DebugMessagesStorageEnabled &&
+                        _extendedConfig.UseDebugLogForEachCall)
                     {
-                        var userContextAccessor = scope.ServiceProvider.GetRequiredService<UserContextAccessor>();
-                        var requestAccessor = scope.ServiceProvider.GetRequiredService<RequestAccessor>();
-                        var responseAccessor = scope.ServiceProvider.GetRequiredService<ResponseAccessor>();
-                        requestAccessor.SetRequestAccessor(schedulerAgentTaskModel.RequestAccessor);
-                        if (_extendedConfig.AllowDebugMode && _extendedConfig.DebugMessagesStorageEnabled)
-                        {
-                            requestAccessor.UseDebug = true;
-                        }
-                        userContextAccessor.SetLoginId(schedulerAgentTaskModel.LoginId);
-                        UserContextAccessor.AsyncScheduledLoginId.Value = schedulerAgentTaskModel.LoginId;
-                        schedulerAgentTaskModel.SchedulerAgentTaskState = SchedulerAgentTaskState.InProgress;
-                        await _schedulerAgentTaskProcessor.Update(schedulerAgentTaskModel);
-                        var agentToCallModel = await _agentsProcessor.GetByName(schedulerAgentTaskModel.CompositeAgentName, requestAccessor.WorkspaceId);
-                        if (agentToCallModel == null)
-                        {
-                            schedulerAgentTaskModel.Result = "Agent to call not found";
-                            schedulerAgentTaskModel.SchedulerAgentTaskState = SchedulerAgentTaskState.Failed;
-                            await _schedulerAgentTaskProcessor.Update(schedulerAgentTaskModel);
-                            return;
-                        }
-                        var parameters = schedulerAgentTaskModel.Parameters.JsonGet<Dictionary<string, string>>() ?? new Dictionary<string, string>();
-                        var result = string.Empty;
-                        if (agentToCallModel.Type == AgentType.Composite)
-                        {
-                            var compositeAgent = scope.ServiceProvider.GetRequiredService<ICompositeAgent>();
-                            result = await compositeAgent.DoCallWrapper(agentToCallModel, parameters);
-                        }
-                        else if (agentToCallModel.Type == AgentType.CsharpCode)
-                        {
-                            var csharpCodeAgent = scope.ServiceProvider.GetRequiredService<ICsharpCodeAgent>();
-                            result = await csharpCodeAgent.DoCallWrapper(agentToCallModel, parameters);
-                        }
-                        else if (agentToCallModel.Type == AgentType.PythonCode)
-                        {
-                            var pythonCodeAgent = scope.ServiceProvider.GetRequiredService<IPythonCodeAgent>();
-                            result = await pythonCodeAgent.DoCallWrapper(agentToCallModel, parameters);
-                        }
-                        schedulerAgentTaskModel.Result = HttpUtility.HtmlDecode(result);
-                        schedulerAgentTaskModel.SchedulerAgentTaskState = SchedulerAgentTaskState.Completed;
-                        await _schedulerAgentTaskProcessor.Update(schedulerAgentTaskModel);
-                        var login = await _loginProcessor.GetById(schedulerAgentTaskModel.LoginId);
-                        if (_extendedConfig.AllowDebugMode && _extendedConfig.DebugMessagesStorageEnabled)
-                        {
-                            var parametersString = string.Join(Environment.NewLine, parameters.Select(x => $" - {x.Key}: {x.Value}"));
-                            await _debugLogProcessor.Add(
-                                login?.Login ?? "",
-                                $"Agent (Background): {schedulerAgentTaskModel.CompositeAgentName}{Environment.NewLine}Parameters:{Environment.NewLine}{parametersString}",
-                                new MessageDialogViewModel
-                                {
-                                    Messages = new List<MessageDialogViewModel.Message>
-                                    {
-                                        new()
-                                        {
-                                            Text = result,
-                                            SpentTokens = responseAccessor.CurrentMessage.SpentTokens,
-                                            DebugMessages = responseAccessor.CurrentMessage.DebugMessages
-                                        }
-                                    }
-                                }, agentToCallModel.WorkspaceId ?? 0);
-                        }
+                        requestAccessor.UseDebug = true;
                     }
-                    catch (Exception e)
+
+                    userContextAccessor.SetLoginId(schedulerAgentTaskModel.LoginId);
+                    UserContextAccessor.AsyncScheduledLoginId.Value = schedulerAgentTaskModel.LoginId;
+
+                    schedulerAgentTaskModel.SchedulerAgentTaskState = SchedulerAgentTaskState.InProgress;
+                    await _schedulerAgentTaskProcessor.Update(schedulerAgentTaskModel);
+
+                    var agentToCall = await _agentsProcessor.GetByName(
+                        schedulerAgentTaskModel.CompositeAgentName,
+                        requestAccessor.WorkspaceId);
+
+                    if (agentToCall == null)
                     {
-                        schedulerAgentTaskModel.Result = e.Message;
+                        schedulerAgentTaskModel.Result = "Agent to call not found";
                         schedulerAgentTaskModel.SchedulerAgentTaskState = SchedulerAgentTaskState.Failed;
                         await _schedulerAgentTaskProcessor.Update(schedulerAgentTaskModel);
+                        return;
+                    }
+
+                    parametersValues = schedulerAgentTaskModel.Parameters
+                        .JsonGet<Dictionary<string, string>>() ?? new Dictionary<string, string>();
+
+                    workspaceId = agentToCall.WorkspaceId ?? 0;
+
+                    result = agentToCall.Type switch
+                    {
+                        AgentType.Composite => await sp.GetRequiredService<ICompositeAgent>()
+                            .DoCallWrapper(agentToCall, parametersValues),
+                        AgentType.CsharpCode => await sp.GetRequiredService<ICsharpCodeAgent>()
+                            .DoCallWrapper(agentToCall, parametersValues),
+                        AgentType.PythonCode => await sp.GetRequiredService<IPythonCodeAgent>()
+                            .DoCallWrapper(agentToCall, parametersValues),
+                        AgentType.NodeJsCode => await sp.GetRequiredService<INodeJsCodeAgent>()
+                            .DoCallWrapper(agentToCall, parametersValues),
+                        AgentType.CompositeCSharp => await sp.GetRequiredService<ICompositeCSharpAgent>()
+                            .DoCallWrapper(agentToCall, parametersValues),
+                        AgentType.CompositePython => await sp.GetRequiredService<ICompositePythonAgent>()
+                            .DoCallWrapper(agentToCall, parametersValues),
+                        AgentType.CompositeLoop => await sp.GetRequiredService<ICompositeLoopAgent>()
+                            .DoCallWrapper(agentToCall, parametersValues),
+                        AgentType.CompositeLoopV2 => await sp.GetRequiredService<ICompositeLoopV2Agent>()
+                            .DoCallWrapper(agentToCall, parametersValues),
+                        AgentType.Flow => await sp.GetRequiredService<IFlowAgent>()
+                            .DoCallWrapper(agentToCall, parametersValues),
+                        _ => throw new NotSupportedException($"Unsupported agent type: {agentToCall.Type}")
+                    };
+
+                    schedulerAgentTaskModel.Result = HttpUtility.HtmlDecode(result);
+                    schedulerAgentTaskModel.SchedulerAgentTaskState = SchedulerAgentTaskState.Completed;
+                    await _schedulerAgentTaskProcessor.Update(schedulerAgentTaskModel);
+                }
+                catch (Exception e)
+                {
+                    schedulerAgentTaskModel.Result = e.Message;
+                    schedulerAgentTaskModel.SchedulerAgentTaskState = SchedulerAgentTaskState.Failed;
+                    await _schedulerAgentTaskProcessor.Update(schedulerAgentTaskModel);
+                }
+                finally
+                {
+                    var login = await _loginProcessor.GetById(schedulerAgentTaskModel.LoginId);
+                    if (_extendedConfig.AllowDebugMode && _extendedConfig.DebugMessagesStorageEnabled)
+                    {
+                        var parametersString = string.Join(Environment.NewLine,
+                            parametersValues.Select(x => $" - {x.Key}: {x.Value}"));
+
+                        await _debugLogProcessor.Add(
+                            login?.Login ?? "",
+                            $"Agent (Background): {schedulerAgentTaskModel.CompositeAgentName}{Environment.NewLine}" +
+                            $"Parameters:{Environment.NewLine}{parametersString}",
+                            new MessageDialogViewModel
+                            {
+                                Messages = new List<MessageDialogViewModel.Message>
+                                {
+                                    new()
+                                    {
+                                        Text = result,
+                                        SpentTokens = responseAccessor.CurrentMessage.SpentTokens,
+                                        DebugMessages = responseAccessor.CurrentMessage.DebugMessages
+                                    }
+                                }
+                            },
+                            workspaceId);
                     }
                 }
+
                 schedulerAgentTaskModel = await _schedulerAgentTaskProcessor.GetNext();
             }
+
             await _schedulerAgentTaskProcessor.RemoveExpired();
         }
     }
 
     public interface IBackgroundWorkerAgentService
     {
-        public Task ProcessTask();
+        Task ProcessTask();
     }
 }

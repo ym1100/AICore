@@ -19,6 +19,7 @@ namespace AiCoreApi.Models.DbModels
         public List<TagModel> Tags { get; set; } = new();
         public int Version { get; set; } = 0;
         public int? WorkspaceId { get; set; }
+        public string? FlowName { get; set; }
 
     }
 
@@ -67,5 +68,28 @@ namespace AiCoreApi.Models.DbModels
         StabilityAiImages = 33,
         OcrBuildClassifierAgent = 34,
         AzureLogAnalytics = 35,
+        GoogleSearchApi = 36,
+        Smtp = 37,
+        Imap = 38,
+        GraphMail = 39,
+        GraphTeamsNotification = 40,
+        GraphTeamsListener = 41,
+        AzDoWiki = 42,
+        NodeJsCode = 43,
+        Embedding = 44,
+        Qdrant = 45,
+        CompositeCSharp = 46,
+        CompositePython = 47,
+        OpenSearch = 48,
+        CompositeLoop = 49,
+        Git = 50,
+        Flow = 51,
+        MemZero = 52,
+        KnowledgeBase = 53,
+        Confluence = 54,
+        GraphMailNotification = 55,
+        McpClient = 56,
+        OAuth2 = 57,
+        CompositeLoopV2 = 58
     }
 }

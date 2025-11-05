@@ -11,6 +11,7 @@ namespace AiCoreApi.Services.IngestionServices
         {
             public const string EmbeddingConnectionField = "EmbeddingConnection";
             public const string VectorDbConnectionField = "VectorDBConnectionName";
+            public const string AutoSyncField = "AutoSync";
         }
         private readonly IConnectionProcessor _connectionProcessor;
         private readonly Config _config;
@@ -38,6 +39,18 @@ namespace AiCoreApi.Services.IngestionServices
                 connection = connections.First(x => x.Type.IsEmbeddingConnection())!;
                 ingestion.Content[Constants.EmbeddingConnectionField] = connection.Name;
             }
+            if (connection == null)
+                throw new ApplicationException("No connection found");
+            return connection;
+        }
+
+        public async Task<ConnectionModel> GetDataSourceConnection(IngestionModel ingestion, ConnectionType connectionType, string connectionFieldName)
+        {
+            var connectionId = ingestion.Content.ContainsKey(connectionFieldName) ? ingestion.Content[connectionFieldName] : "";
+            var connections = await GetConnections(ingestion.WorkspaceId);
+            if (connections.Count == 0)
+                throw new ApplicationException("No connections found");
+            var connection = connections.Find(x => x.Type == connectionType && x.ConnectionId.ToString() == connectionId);
             if (connection == null)
                 throw new ApplicationException("No connection found");
             return connection;
@@ -93,6 +106,7 @@ namespace AiCoreApi.Services.IngestionServices
     public interface IDataIngestionHelperService
     {
         Task<ConnectionModel> GetEmbeddingConnection(IngestionModel ingestion);
+        Task<ConnectionModel> GetDataSourceConnection(IngestionModel ingestion, ConnectionType connectionType, string connectionFieldName);
         Task FillVectorDbConnection(IngestionModel ingestion, EmbeddingConnectionModel embeddingConnectionModel);
         Task<TranslateStepModel> GetTranslateStepModel(IngestionModel ingestion);
     }

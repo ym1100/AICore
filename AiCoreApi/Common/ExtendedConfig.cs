@@ -11,37 +11,22 @@ namespace AiCoreApi.Common;
 
 public class ExtendedConfig
 {
-    private DateTime _nextRefresh = DateTime.MinValue;
     private ConcurrentDictionary<string, string> _configValues = new();
-    private readonly ISettingsProcessor _settingsProcessor;
-    private const int RefreshTimeSec = 15;
     private readonly object _lock = new();
 
     private readonly string _appSettings = File.ReadAllText("appsettings.json");
 
-    public ExtendedConfig(ISettingsProcessor settingsProcessor)
-    {
-        _settingsProcessor = settingsProcessor;
-    }
-
-    public void Reset()
+    public void Reset(ISettingsProcessor settingsProcessor)
     {
         lock (_lock)
         {
-            if (DateTime.Now > _nextRefresh)
-            {
-                _configValues = new ConcurrentDictionary<string, string>(_settingsProcessor.Get(SettingType.Common));
-                _nextRefresh = DateTime.Now.AddSeconds(RefreshTimeSec);
-            }
+            _configValues = new ConcurrentDictionary<string, string>(settingsProcessor.Get(SettingType.Common));
         }
     }
 
     private T GetValue<T>(string key) => GetValue(key, default(T));
     private T GetValue<T>(string key, T defaultValue)
     {
-        if (DateTime.Now > _nextRefresh)
-            Reset();
-
         if (!_configValues.TryGetValue(key, out var value))
         {
             value = Environment.GetEnvironmentVariable(key.ToUpper());
@@ -58,12 +43,6 @@ public class ExtendedConfig
     }
 
     [Category(CategoryAttribute.ConfigCategoryEnum.Common)]
-    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
-    [Description("Use Search tab in main menu")]
-    [Tooltip("Indicates if the Search tab should be visible in the main menu. In Search mode, we utilize a highly efficient vector search against the Qdrant database, avoiding the cost of token-based Chat.")]
-    public bool UseSearchTab => GetValue<bool>("UseSearchTab");
-
-    [Category(CategoryAttribute.ConfigCategoryEnum.Common)]
     [Description("Proxy")]
     [Tooltip("Proxy is used to route all requests through a proxy server. Can be used for debug purposes, i.e. to use Fiddler. Sample: http://host.docker.internal:8888")]
     public string Proxy => GetValue<string>("Proxy");
@@ -72,6 +51,11 @@ public class ExtendedConfig
     [Description("No information found text")]
     [Tooltip("Text that is displayed when no information is found or something went wrong within some Agent or Planner.")]
     public string NoInformationFoundText => GetValue<string>("NoInformationFoundText");
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.Common)]
+    [Description("Daily token limit reached text")]
+    [Tooltip("Text that is displayed when the daily token limit is reached. This text is shown in the Chat window when the user has exceeded their daily token limit for AI model interactions. It informs the user that they cannot continue using the AI model until the next day.")]
+    public string DailyTokenLimitReachedText => GetValue<string>("DailyTokenLimitReachedText", "DAILY_TOKEN_LIMIT_REACHED");
 
     [Category(CategoryAttribute.ConfigCategoryEnum.Common)]
     [Description("Planner prompt")]
@@ -273,23 +257,11 @@ public class ExtendedConfig
     [Tooltip("The Favicon URL is the web address that points to the image file representing the application's favicon. This favicon is displayed in the browser tab, providing a visual identifier for the application.")]
     public string FavIconUrl => GetValue<string>("FavIconUrl", "/logo.ico");
 
-    [Category(CategoryAttribute.ConfigCategoryEnum.Jira)]
-    [DataType(DataTypeAttribute.ConfigDataTypeEnum.String)]
-    [Description("JIRA Connector url")]
-    [Tooltip("The JIRA Connector URL is used to specify the URL of the JIRA Connector. This URL is used to connect to the JIRA service.")]
-    public string JiraConnectorUrl => GetValue<string>("JiraConnectorUrl");
-
-    [Category(CategoryAttribute.ConfigCategoryEnum.Jira)]
-    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Password)]
-    [Description("JIRA Connector Credentials")]
-    [Tooltip("The JIRA Connector Credentials are used to authenticate the JIRA Connector (Basic auth, login:password here). These credentials are used to connect to the JIRA service.")]
-    public string JiraConnectorCredentials => GetValue<string>("JiraConnectorCredentials");
-
-    [Category(CategoryAttribute.ConfigCategoryEnum.Jira)]
-    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Link)]
-    [Description("Set credentials for JIRA")]
-    [Tooltip("Click here to set credentials for JIRA Connector.")]
-    public string JiraAuthUrl => GetValue<string>("JiraAuthUrl");
+    [Category(CategoryAttribute.ConfigCategoryEnum.UiTheme)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Dropdown, new[] { "Markdown", "Html", "PlainText" })]
+    [Description("Default Message Viewer")]
+    [Tooltip("Default Message Viewer is used to specify the default message viewer for the application. This viewer is used to display messages in the chat window. The available options are: markdown, html, and text.")]
+    public string DefaultMessageViewer => GetValue<string>("DefaultMessageViewer", "Markdown");
 
     [Category(CategoryAttribute.ConfigCategoryEnum.Debug)]
     [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
@@ -308,6 +280,12 @@ public class ExtendedConfig
     [Description("Debug Messages Storage Enabled")]
     [Tooltip("When enabled, the system stores debug messages for a specified number of days.")]
     public bool DebugMessagesStorageEnabled => GetValue<bool>("DebugMessagesStorageEnabled", false);
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.Debug)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
+    [Description("Use Debug Log For Each Call")]
+    [Tooltip("Specifies if Debug Log should be used for each call. When enabled, the system logs detailed debug information for each call, which can be useful for troubleshooting and analysis.")]
+    public bool UseDebugLogForEachCall => GetValue<bool>("UseDebugLogForEachCall", false);
 
     [Category(CategoryAttribute.ConfigCategoryEnum.Nuget)]
     [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
@@ -333,40 +311,17 @@ public class ExtendedConfig
     [Tooltip("The Custom Nuget Feed API Key is used to authenticate the custom Nuget feed. This key is used for package management.")]
     public string CustomNugetFeedApiKey => GetValue<string>("CustomNugetFeedApiKey", "");
 
-    [Category(CategoryAttribute.ConfigCategoryEnum.Logging)]
-    [Description("Log Level")]
-    [Tooltip("Log Level is used to specify the level of logging that the system should use. The log level determines the amount of information that is logged by the system. The available log levels are: Debug, Information, Warning, Error, and Critical.")]
-    public string LogLevel => GetValue<string>("LogLevel", "Debug");
-
-    [Category(CategoryAttribute.ConfigCategoryEnum.Logging)]
+    [Category(CategoryAttribute.ConfigCategoryEnum.Nuget)]
     [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
-    [Description("Log Login/Logout events")]
-    [Tooltip("Log Login/Logout events specifies if the system should log login and logout events. When enabled, the system logs information about user logins and logouts.")]
-    public bool LogLoginLogout => GetValue<bool>("LogLoginLogout", false);
+    [Description("Use Nuget.org as Primary Feed")]
+    [Tooltip("Specifies if Nuget.org is used as the primary feed. When enabled, the system uses Nuget.org as the primary feed for package management, and custom as a fallback.")]
+    public bool UseNugetOrgAsPrimaryFeed => GetValue<bool>("UseNugetOrgAsPrimaryFeed", true);
 
-    [Category(CategoryAttribute.ConfigCategoryEnum.Logging)]
+    [Category(CategoryAttribute.ConfigCategoryEnum.Nuget)]
     [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
-    [Description("Access Token check events")]
-    [Tooltip("Log Access Token check events specifies if the system should log access token check events. When enabled, the system logs information about access token checks.")]
-    public bool LogAccessTokenCheck => GetValue<bool>("LogAccessTokenCheck", false);
-
-    [Category(CategoryAttribute.ConfigCategoryEnum.Logging)]
-    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
-    [Description("Log Agent Run events")]
-    [Tooltip("Log Agent Run specifies if the system should log Agent run events. When enabled, the system logs information about Agent runs.")]
-    public bool LogAgentRun => GetValue<bool>("LogAgentRun", false);
-
-    [Category(CategoryAttribute.ConfigCategoryEnum.Logging)]
-    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
-    [Description("Log Agent Result events")]
-    [Tooltip("Log Agent Result specifies if the system should log Agent result events. When enabled, the system logs information about Agent results.")]
-    public bool LogAgentResult => GetValue<bool>("LogAgentResult", false);
-
-    [Category(CategoryAttribute.ConfigCategoryEnum.Logging)]
-    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
-    [Description("Log Agent PII info (input parameters/result)")]
-    [Tooltip("Log Agent PII info specifies if the system should log Agent PII info. When enabled, the system logs Agent input parameters and result.")]
-    public bool LogAgentPii => GetValue<bool>("LogAgentPii", false);
+    [Description("Skip System package load")]
+    [Tooltip("Specifies if the system should skip loading system packages. When enabled, the system skips loading system packages that are not explicitly specified in Agents code.")]
+    public bool SkipNonExplicitSystemPackageLoad => GetValue<bool>("SkipNonExplicitSystemPackageLoad", true);
 
     [Category(CategoryAttribute.ConfigCategoryEnum.KeyVaultStorage)]
     [DataType(DataTypeAttribute.ConfigDataTypeEnum.String)]
@@ -433,6 +388,67 @@ public class ExtendedConfig
     [Description("Use Git Storage")]
     [Tooltip("Specifies if the system should use Git Storage. When enabled, the system uses Git Storage to store Agents History.")]
     public bool UseGitStorage => GetValue<bool>("UseGitStorage", false);
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.McpServer)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
+    [Description("Enable MCP Server")]
+    [Tooltip("Specifies if the system should to use Agent and Tools via MCP Server.")]
+    public bool UseMcpServer => GetValue<bool>("UseMcpServer", false);
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.McpServer)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.String)]
+    [Description("MCP Server calls acts as Login")]
+    [Tooltip("MCP Server calls will be executed in a context of this user.")]
+    public string McpServerUser => GetValue<string>("McpServerUser", "");
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.McpServer)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.String)]
+    [Description("MCP Auth Header name")]
+    [Tooltip("MCP Auth Header name is used to specify the name of the header that will be used to authenticate the MCP Server calls.")]
+    public string McpAuthHeaderName => GetValue<string>("McpAuthHeaderName", "");
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.PublicCalls)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
+    [Description("Enable Public calls")]
+    [Tooltip("Specifies if the system should allow to use Agent and Tools via non-Authorized calls.")]
+    public bool UsePublicCalls => GetValue<bool>("UsePublicCalls", false);
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.PublicCalls)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.String)]
+    [Description("Public user calls act as Login")]
+    [Tooltip("Agents and Tools will be executed in a context of this user.")]
+    public string PublicCallsUser => GetValue<string>("PublicCallsUser", "");
+
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.WebHooksCalls)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
+    [Description("Enable WebHooks")]
+    [Tooltip("Specifies if the system should allow to use WebHooks for Agents and Tools calls. When enabled, the system allows to use WebHooks for Agents and Tools calls.")]
+    public bool UseWebHooks => GetValue<bool>("UseWebHooks", false);
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.WebHooksCalls)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
+    [Description("Use WebHooks in Debug Mode")]
+    [Tooltip("Specifies if the system should use Debug Mode for WebHooks. When enabled, the system uses Debug Mode for WebHooks calls, allowing to see the debug flow.")]
+    public bool UseDebugModeForWebHooks => GetValue<bool>("UseDebugModeForWebHooks", false);
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.WebHooksCalls)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.String)]
+    [Description("WebHooks user calls act as Login")]
+    [Tooltip("Agents and Tools will be executed in a context of this user.")]
+    public string WebHooksCallsUser => GetValue<string>("WebHooksCallsUser", "");
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.AgentsDescription)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.Boolean)]
+    [Description("Enable Agents Description")]
+    [Tooltip("Specifies if the system should allow to use Agents Description feature that provides detailed information about each Agent and Tool, including their purpose, capabilities, and usage instructions. This description is displayed in the UI when selecting an Agent or Tool for a task.")]
+    public bool UseAgentsDescription => GetValue<bool>("UseAgentsDescription", false);
+
+    [Category(CategoryAttribute.ConfigCategoryEnum.AgentsDescription)]
+    [DataType(DataTypeAttribute.ConfigDataTypeEnum.String)]
+    [Description("LLM Connection Name")]
+    [Tooltip("Specifies which LLM Connection to use for generating Agents and Tools descriptions. The connection must be configured in the LLM Connections settings and should point to a capable AI model that can generate detailed and accurate descriptions based on the Agent's or Tool's functionality.")]
+    public string AgentsDescriptionLlmConnectionName => GetValue<string>("AgentsDescriptionLlmConnectionName", "");
 }
 
 [AttributeUsage(AttributeTargets.Property)]
@@ -441,9 +457,15 @@ public class DataTypeAttribute : Attribute, IAttributeHandler
     public DataTypeAttribute() { }
 
     public ConfigDataTypeEnum DataType { get; }
+    public string[]? Options { get; }
     public DataTypeAttribute(ConfigDataTypeEnum dataType)
     {
         DataType = dataType;
+    }
+
+    public DataTypeAttribute(ConfigDataTypeEnum dataType, string[] options) : this(dataType)
+    {
+        Options = options;
     }
 
     void IAttributeHandler.AddConstraints(SchemaGenerationContextBase context, Attribute attribute)
@@ -461,7 +483,8 @@ public class DataTypeAttribute : Attribute, IAttributeHandler
         Url,
         Color,
         Hidden,
-        Link
+        Link,
+        Dropdown
     }
 }
 
@@ -506,17 +529,21 @@ public class CategoryAttribute : Attribute, IAttributeHandler
         Ingestion,
         [System.ComponentModel.Description("Authentication")]
         Authentication,
-        [System.ComponentModel.Description("JIRA Connector")]
-        Jira,
         [System.ComponentModel.Description("Debug")]
         Debug,
         [System.ComponentModel.Description("Nuget")]
         Nuget,
-        [System.ComponentModel.Description("Logging")]
-        Logging,
         [System.ComponentModel.Description("Key Vault Storage")]
         KeyVaultStorage,
         [System.ComponentModel.Description("Git Storage")]
         GitStorage,
+        [System.ComponentModel.Description("MCP Server")]
+        McpServer,
+        [System.ComponentModel.Description("Public Calls")]
+        PublicCalls,
+        [System.ComponentModel.Description("WebHooks")]
+        WebHooksCalls,
+        [System.ComponentModel.Description("Agents and Tool Description")]
+        AgentsDescription,
     }
 }

@@ -1,7 +1,6 @@
 using System.Text.Json;
 using Microsoft.SemanticKernel;
 using AiCoreApi.Models.DbModels;
-using System.Web;
 using AiCoreApi.Common;
 using AiCoreApi.Data.Processors;
 using Npgsql;
@@ -30,12 +29,12 @@ SET aicore_session_context.login_type = '{1}';
         private readonly ResponseAccessor _responseAccessor;
 
         public PostgreSqlAgent(
+            IBaseAgentHelper baseAgentHelper,
             IConnectionProcessor connectionProcessor,
             IEntraTokenProvider entraTokenProvider,
             RequestAccessor requestAccessor,
             ResponseAccessor responseAccessor,
-            ExtendedConfig extendedConfig,
-            ILogger<PostgreSqlAgent> logger) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ILogger<PostgreSqlAgent> logger) : base(baseAgentHelper, logger)
         {
             _connectionProcessor = connectionProcessor;
             _entraTokenProvider = entraTokenProvider;
@@ -45,15 +44,14 @@ SET aicore_session_context.login_type = '{1}';
         
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
             var connectionName = agent.Content[AgentContentParameters.ConnectionName].Value;
-            var sqlQuery = ApplyParameters(agent.Content[AgentContentParameters.SqlQuery].Value, parameters);
+            var sqlQuery = await GetParameterValueAsync(AgentContentParameters.SqlQuery);
 
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Request", sqlQuery);
             var connections = await _connectionProcessor.List(_requestAccessor.WorkspaceId);
-            var connection = GetConnection(_requestAccessor, _responseAccessor, connections, ConnectionType.PostgreSql, _debugMessageSenderName, connectionName: connectionName);
+            var connection = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.PostgreSql, _debugMessageSenderName, connectionName: connectionName);
             var result = await ExecuteScript(sqlQuery, connection, parameters);
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Response", result);
             return result;
@@ -96,27 +94,35 @@ SET aicore_session_context.login_type = '{1}';
             }
 
             await using var command = new NpgsqlCommand(script, pgConnection);
-            await using var reader = await command.ExecuteReaderAsync();
-            var tables = new List<List<Dictionary<string, object?>>>();
-            do
+            try
             {
-                var rows = new List<Dictionary<string, object?>>();
-                while (await reader.ReadAsync().ConfigureAwait(false))
+                await using var reader = await command.ExecuteReaderAsync();
+                var tables = new List<List<Dictionary<string, object?>>>();
+                do
                 {
-                    var row = new Dictionary<string, object?>();
-                    for (int i = 0; i < reader.FieldCount; i++)
+                    var rows = new List<Dictionary<string, object?>>();
+                    while (await reader.ReadAsync().ConfigureAwait(false))
                     {
-                        row[reader.GetName(i)] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                        var row = new Dictionary<string, object?>();
+                        for (int i = 0; i < reader.FieldCount; i++)
+                        {
+                            row[reader.GetName(i)] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                        }
+                        rows.Add(row);
                     }
-                    rows.Add(row);
-                }
-                if (rows.Count > 0)
-                {
-                    tables.Add(rows);
-                }
+                    if (rows.Count > 0)
+                    {
+                        tables.Add(rows);
+                    }
 
-            } while (await reader.NextResultAsync().ConfigureAwait(false));
-            return JsonSerializer.Serialize(tables);
+                } while (await reader.NextResultAsync().ConfigureAwait(false));
+                return JsonSerializer.Serialize(tables);
+            }
+            catch (Exception ex)
+            {
+                _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Error:", $"{ex.Message}, query:{Environment.NewLine}{script}");
+                throw;
+            }
         }
 
         string PrepareInitSessionQuery()

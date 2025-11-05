@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.RegularExpressions;
 using AiCoreApi.Common.Extensions;
+using AiCoreApi.Common.Monitoring;
 using AiCoreApi.Data.Processors;
 using AiCoreApi.Models.DbModels;
 using Microsoft.KernelMemory.AI;
@@ -8,30 +9,26 @@ using Newtonsoft.Json;
 
 namespace AiCoreApi.Common
 {
-    public class OpenAiHttpCallHandler : DelegatingHandler
+    public class LlmHttpCallHandler : DelegatingHandler
     {
+        private readonly UserContextAccessor _userContextAccessor;
         private readonly IServiceProvider _serviceProvider;
 
-        public OpenAiHttpCallHandler(
-            ExtendedConfig config, 
-            IServiceProvider serviceProvider) : base(
-            string.IsNullOrEmpty(config.Proxy)
-                ? new HttpClientHandler()
-                : new HttpClientHandler
-                {
-                    ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
-                    Proxy = new WebProxy(config.Proxy)
-                })
+        public LlmHttpCallHandler(
+            UserContextAccessor userContextAccessor,
+            IServiceProvider serviceProvider)
         {
             _serviceProvider = serviceProvider;
+            _userContextAccessor = userContextAccessor;
         }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var httpContext = _serviceProvider.GetService<IHttpContextAccessor>()?.HttpContext;
+            var metricsService = _serviceProvider.GetRequiredService<ICommonMetricsService>();  
+            var httpContext = _serviceProvider.GetRequiredService<IHttpContextAccessor>()?.HttpContext;
             var serviceProvider = httpContext?.RequestServices ?? _serviceProvider;
 
-            var connectionProcessor = serviceProvider.GetService<IConnectionProcessor>();
+            var connectionProcessor = serviceProvider.GetRequiredService<IConnectionProcessor>();
             var connectionType = GetConnectionType(request);
             if (connectionType == null)
                 return await base.SendAsync(request, cancellationToken);
@@ -40,21 +37,23 @@ namespace AiCoreApi.Common
 
             if (string.IsNullOrEmpty(modelDeploymentName))
                 return await base.SendAsync(request, cancellationToken);
-            var requestAccessor = serviceProvider.GetService<RequestAccessor>();
+            var requestAccessor = serviceProvider.GetRequiredService<RequestAccessor>();
             var connections = await connectionProcessor.List(requestAccessor.WorkspaceId);
 
             var connection = connections.FirstOrDefault(conn => conn.Type == connectionType.Value &&
                 (conn.Type == ConnectionType.AzureOpenAiLlm && conn.Content["deploymentName"].ToLower() == modelDeploymentName) ||
                 (conn.Type == ConnectionType.DeepSeekLlm && conn.Content["modelName"].ToLower() == modelDeploymentName) ||
-                (conn.Type == ConnectionType.OpenAiLlm && conn.Content["modelName"].ToLower() == modelDeploymentName));
+                (conn.Type == ConnectionType.OpenAiLlm && conn.Content["modelName"].ToLower() == modelDeploymentName) ||
+                (conn.Type == ConnectionType.CohereLlm && conn.Content["modelName"].ToLower() == modelDeploymentName) ||
+                (conn.Type == ConnectionType.GeminiLlm && conn.Content["modelName"].ToLower() == modelDeploymentName));
             connection = await ApplyAzureOpenAiLlmCarousel(serviceProvider, request, connections, connection, modelDeploymentName);
             if (connection == null)
                 throw new TokensLimitException($"Model Deployment was not found in LLM connections: {modelDeploymentName}");
             var tokenLimitPerDay = Convert.ToInt64(connection.Content["tokenLimitPerDay"]);
-            var userContextAccessor = serviceProvider.GetService<UserContextAccessor>();
-            var spentProcessor = serviceProvider.GetService<ISpentProcessor>();
-            var loginProcessor = serviceProvider.GetService<ILoginProcessor>();
-            var logger = serviceProvider.GetService<ILogger<OpenAiHttpCallHandler>>();
+            var userContextAccessor = serviceProvider.GetRequiredService<UserContextAccessor>();
+            var spentProcessor = serviceProvider.GetRequiredService<ISpentProcessor>();
+            var loginProcessor = serviceProvider.GetRequiredService<ILoginProcessor>();
+            var logger = serviceProvider.GetRequiredService<ILogger<LlmHttpCallHandler>>();
 
             var loginId = (await userContextAccessor?.GetLoginIdAsync()) ?? UserContextAccessor.AsyncScheduledLoginId.Value;
             if (loginId == null)
@@ -72,22 +71,56 @@ namespace AiCoreApi.Common
 
             var response = await base.SendAsync(request, cancellationToken);
 
-            var currentRequestSpent = await GetCurrentRequestSpent(request, response, cancellationToken);
+            var currentRequestSpent = await GetCurrentRequestSpent(request, response, connectionType, cancellationToken);
             spent.TokensIncoming += currentRequestSpent.TokensIncoming;
             spent.TokensOutgoing += currentRequestSpent.TokensOutgoing;
             logger.LogInformation("{Login}, Action:{Action}, Model: {Model}, Incoming: {Incoming}, Outgoing: {Outgoing}",
                 login.Login, "LLM", modelDeploymentName, currentRequestSpent.TokensIncoming, currentRequestSpent.TokensOutgoing);
             await spentProcessor.Update(spent);
 
+            if (metricsService != null)
+            {
+                var workspace = await GetWorkspace(serviceProvider, requestAccessor);
+                var agent = await GetAgent(serviceProvider, requestAccessor);
+
+                metricsService.AddOutgoingTokens(currentRequestSpent.TokensIncoming, connection, login, workspace, agent);
+                metricsService.AddIncomingTokens(currentRequestSpent.TokensOutgoing, connection, login, workspace, agent);
+            }
+
             // update spent tokens in response accessor
             if (httpContext != null)
             {
-                var responseAccessor = serviceProvider.GetService<ResponseAccessor>();
+                var responseAccessor = serviceProvider.GetRequiredService<ResponseAccessor>();
                 if (responseAccessor != null)
                     responseAccessor.AddSpentTokens(connection.Name, currentRequestSpent.TokensOutgoing, currentRequestSpent.TokensIncoming);
-
             }
             return response;
+        }
+
+        private async Task<WorkspaceModel?> GetWorkspace(IServiceProvider serviceProvider, RequestAccessor requestAccessor)
+        {
+            if (requestAccessor.WorkspaceId.HasValue)
+            {
+                var workspaceProcessor = serviceProvider.GetRequiredService<IWorkspaceProcessor>();
+                if (workspaceProcessor != null)
+                {
+                    return await workspaceProcessor.Get(requestAccessor.WorkspaceId.Value);
+                }
+            }
+            return null;
+        }
+
+        private async Task<AgentModel?> GetAgent(IServiceProvider serviceProvider, RequestAccessor requestAccessor)
+        {
+            if (requestAccessor.AgentId.HasValue)
+            {
+                var agentsProcessor = serviceProvider.GetRequiredService<IAgentsProcessor>();
+                if (agentsProcessor != null)
+                {
+                    return await agentsProcessor.GetById(requestAccessor.AgentId.Value);
+                }
+            }
+            return null;
         }
 
         private async Task<ConnectionModel> ApplyAzureOpenAiLlmCarousel(IServiceProvider serviceProvider, HttpRequestMessage request, List<ConnectionModel> connections, ConnectionModel connection, string modelDeploymentName)
@@ -116,7 +149,7 @@ namespace AiCoreApi.Common
                         request.Headers.Add("api-key", connection.Content["azureOpenAiKey"]);
                     else
                     {
-                        var entraTokenProvider = serviceProvider.GetService<IEntraTokenProvider>();
+                        var entraTokenProvider = serviceProvider.GetRequiredService<IEntraTokenProvider>();
                         var accessToken = await entraTokenProvider.GetAccessTokenObjectAsync(accessType, "https://cognitiveservices.azure.com/.default");
                         request.Headers.Remove("Authorization");
                         request.Headers.Add("Authorization", $"Bearer {accessToken.Token}");
@@ -141,6 +174,10 @@ namespace AiCoreApi.Common
                 return ConnectionType.AzureOpenAiLlm;
             if (request.Method == HttpMethod.Post && request.RequestUri.AbsoluteUri.Contains("api.deepseek.com"))
                 return ConnectionType.DeepSeekLlm;
+            if (request.Method == HttpMethod.Post && request.RequestUri.AbsoluteUri.Contains("generativelanguage.googleapis.com"))
+                return ConnectionType.GeminiLlm;
+            if (request.Method == HttpMethod.Post && request.RequestUri.AbsoluteUri.Contains("api.cohere.com"))
+                return ConnectionType.CohereLlm;
             return null;
         }
 
@@ -155,11 +192,17 @@ namespace AiCoreApi.Common
                 if (azureOpenAiMatch.Success)
                     return azureOpenAiMatch.Groups[1].Value;
             }
-            if (connectionType == ConnectionType.OpenAiLlm || 
-                connectionType == ConnectionType.DeepSeekLlm)
+            if (connectionType == ConnectionType.OpenAiLlm ||
+                connectionType == ConnectionType.DeepSeekLlm ||
+                connectionType == ConnectionType.CohereLlm)
             {
                 var requestText = await request.Content?.ReadAsStringAsync(cancellationToken)!;
                 return requestText.JsonGet<string>("model") ?? string.Empty;
+            }
+            if (connectionType == ConnectionType.GeminiLlm)
+            {
+                var model = request.RequestUri.PathAndQuery.Split('/').Last().Split(':').First();
+                return model;
             }
             return string.Empty;
         }
@@ -172,7 +215,7 @@ namespace AiCoreApi.Common
             return requestTokensCount;
         }
 
-        private async Task<SpentModel> GetCurrentRequestSpent(HttpRequestMessage request, HttpResponseMessage response, CancellationToken cancellationToken)
+        private async Task<SpentModel> GetCurrentRequestSpent(HttpRequestMessage request, HttpResponseMessage response, ConnectionType? connectionType, CancellationToken cancellationToken)
         {
             var spentModel = new SpentModel();
             string responseTextContent;
@@ -180,6 +223,26 @@ namespace AiCoreApi.Common
             // one time call contains JSON output - parse it
             if (responseText.StartsWith("{"))
             {
+                if (connectionType == ConnectionType.CohereLlm)
+                {
+                    var cohereResponseUsage = responseText.JsonGet<CohereResponseUsage>();
+                    if (cohereResponseUsage?.CohereTokens?.CohereUsage != null)
+                    {
+                        spentModel.TokensIncoming = cohereResponseUsage.CohereTokens.CohereUsage.CompletionTokens;
+                        spentModel.TokensOutgoing = cohereResponseUsage.CohereTokens.CohereUsage.PromptTokens;
+                        return spentModel;
+                    }
+                }
+                if (connectionType == ConnectionType.GeminiLlm)
+                {
+                    var geminiResponseUsage = responseText.JsonGet<GeminiResponseUsage>();
+                    if (geminiResponseUsage?.GeminiUsage != null)
+                    {
+                        spentModel.TokensIncoming = geminiResponseUsage.GeminiUsage.CompletionTokens;
+                        spentModel.TokensOutgoing = geminiResponseUsage.GeminiUsage.PromptTokens;
+                        return spentModel;
+                    }
+                }
                 var responseUsage = responseText.JsonGet<ResponseUsage>();
                 // if response contains usage info
                 if (responseUsage?.Usage != null)
@@ -234,6 +297,40 @@ namespace AiCoreApi.Common
             [JsonProperty("completion_tokens")]
             public int CompletionTokens { get; set; }
             [JsonProperty("prompt_tokens")]
+            public int PromptTokens { get; set; }
+        }
+
+        public class GeminiResponseUsage
+        {
+            [JsonProperty("usageMetadata")]
+            public GeminiUsage? GeminiUsage { get; set; }
+        }
+
+        public class GeminiUsage
+        {
+            [JsonProperty("candidatesTokenCount")]
+            public int CompletionTokens { get; set; }
+            [JsonProperty("promptTokenCount")]
+            public int PromptTokens { get; set; }
+        }
+
+        public class CohereResponseUsage
+        {
+            [JsonProperty("meta")]
+            public CohereTokens? CohereTokens { get; set; }
+        }
+
+        public class CohereTokens
+        {
+            [JsonProperty("tokens")]
+            public CohereUsage? CohereUsage { get; set; }
+        }
+
+        public class CohereUsage
+        {
+            [JsonProperty("input_tokens")]
+            public int CompletionTokens { get; set; }
+            [JsonProperty("output_tokens")]
             public int PromptTokens { get; set; }
         }
     }

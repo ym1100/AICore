@@ -1,6 +1,5 @@
 using Microsoft.SemanticKernel;
 using AiCoreApi.Models.DbModels;
-using System.Web;
 using AiCoreApi.Common;
 using AiCoreApi.Data.Processors;
 using System.Text.RegularExpressions;
@@ -25,12 +24,12 @@ namespace AiCoreApi.SemanticKernel.Agents
         private readonly IConnectionProcessor _connectionProcessor;
 
         public AzureAiSpeechCreateSpeechAgent(
+            IBaseAgentHelper baseAgentHelper,
             RequestAccessor requestAccessor,
             ResponseAccessor responseAccessor,
             IHttpClientFactory httpClientFactory,
             IConnectionProcessor connectionProcessor,
-            ExtendedConfig extendedConfig,
-            ILogger<AzureAiSpeechCreateSpeechAgent> logger) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ILogger<AzureAiSpeechCreateSpeechAgent> logger) : base(baseAgentHelper, logger)
         {
             _requestAccessor = requestAccessor;
             _responseAccessor = responseAccessor;
@@ -40,17 +39,16 @@ namespace AiCoreApi.SemanticKernel.Agents
 
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
-            var voice = ApplyParameters(agent.Content[AgentContentParameters.Voice].Value, parameters);
-            var text = ApplyParameters(agent.Content[AgentContentParameters.Text].Value, parameters);
+            var voice = await GetParameterValueAsync(AgentContentParameters.Voice);
+            var text = await GetParameterValueAsync(AgentContentParameters.Text);
             var speechConnectionName = agent.Content[AgentContentParameters.SpeechConnectionName].Value;
             var quality = agent.Content[AgentContentParameters.Quality].Value;
 
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall", $"Connection: {speechConnectionName}\r\nVoice: {voice}\r\nText: {text}");
             var connections = await _connectionProcessor.List(_requestAccessor.WorkspaceId);
-            var speechConnection = GetConnection(_requestAccessor, _responseAccessor, connections, ConnectionType.AzureAiSpeech, _debugMessageSenderName, connectionName: speechConnectionName);
+            var speechConnection = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.AzureAiSpeech, _debugMessageSenderName, connectionName: speechConnectionName);
             var region = speechConnection.Content["region"];
             var apiKey = speechConnection.Content["apiKey"];
 
@@ -58,7 +56,7 @@ namespace AiCoreApi.SemanticKernel.Agents
 
             var accessToken = await GetAccessToken(apiKey, region);
 
-            using var httpClient = _httpClientFactory.CreateClient("RetryClient");
+            var httpClient = _httpClientFactory.CreateClient(HttpClients.RetryClient);
             httpClient.DefaultRequestHeaders.Accept.Clear();
             httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
             httpClient.DefaultRequestHeaders.Add("Ocp-Apim-Subscription-Region", region);
@@ -130,7 +128,7 @@ namespace AiCoreApi.SemanticKernel.Agents
         {
             var tokenUri = $"https://{region}.api.cognitive.microsoft.com/sts/v1.0/issueToken";
 
-            using var httpClient = _httpClientFactory.CreateClient("RetryClient");
+            var httpClient = _httpClientFactory.CreateClient(HttpClients.RetryClient);
             httpClient.DefaultRequestHeaders.Accept.Clear();
             httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/x-www-form-urlencoded"));
             httpClient.DefaultRequestHeaders.Add("Ocp-Apim-Subscription-Key", apiKey);

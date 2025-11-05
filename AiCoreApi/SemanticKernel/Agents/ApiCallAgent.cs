@@ -3,7 +3,7 @@ using AiCoreApi.Models.DbModels;
 using System.Net.Http.Headers;
 using System.Text;
 using AiCoreApi.Common;
-using System.Web;
+using AiCoreApi.Common.Extensions;
 
 namespace AiCoreApi.SemanticKernel.Agents
 {
@@ -26,11 +26,10 @@ namespace AiCoreApi.SemanticKernel.Agents
         private readonly ResponseAccessor _responseAccessor;
 
         public ApiCallAgent(
+            IBaseAgentHelper baseAgentHelper,
             ILogger<ApiCallAgent> logger,
-            ExtendedConfig extendedConfig,
             IHttpClientFactory httpClientFactory, 
-            ResponseAccessor responseAccessor,
-            RequestAccessor requestAccessor) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ResponseAccessor responseAccessor) : base(baseAgentHelper, logger)
         {
             _httpClientFactory = httpClientFactory;
             _responseAccessor = responseAccessor;
@@ -38,17 +37,16 @@ namespace AiCoreApi.SemanticKernel.Agents
 
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
-            var url = ApplyParameters(agent.Content[AgentContentParameters.Url].Value, parameters);
+            var url = await GetParameterValueAsync(AgentContentParameters.Url);
             var uri = new Uri(url);
             using var httpRequestMessage = new HttpRequestMessage(GetHttpMethod(agent), uri);
             var body = string.Empty;
             if (agent.Content.ContainsKey(AgentContentParameters.Body) 
                 && !string.IsNullOrWhiteSpace(agent.Content[AgentContentParameters.Body].Value))
             {
-                body = ApplyParameters(agent.Content[AgentContentParameters.Body].Value, parameters);
+                body = await GetParameterValueAsync(AgentContentParameters.Body);
                 if (agent.Content.ContainsKey(AgentContentParameters.ContentType) 
                     && !string.IsNullOrWhiteSpace(agent.Content[AgentContentParameters.ContentType].Value))
                 {
@@ -57,21 +55,19 @@ namespace AiCoreApi.SemanticKernel.Agents
                 }
             }
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Request", $"{GetHttpMethod(agent)}: {uri}\r\nBody: \r\n{body}");
-            using var httpClient = GetHttpClient(agent, parameters);
-            using var response = await httpClient.SendAsync(httpRequestMessage);
-            response.EnsureSuccessStatusCode();
-            var responseBody = await response.Content.ReadAsStringAsync();
+            var httpClient = await GetHttpClient(agent, parameters);
+            var responseBody = await httpClient.GetCompressedStringAsync(httpRequestMessage);
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Response", responseBody);
             return responseBody;
         }
 
-        private HttpClient GetHttpClient(AgentModel agent, Dictionary<string, string> parameters)
+        private async Task<HttpClient> GetHttpClient(AgentModel agent, Dictionary<string, string> parameters)
         {
             var noRetry = agent.Content.ContainsKey(AgentContentParameters.UseRetry) && agent.Content[AgentContentParameters.UseRetry].Value.ToLower() == "false";
 
             var httpClient = noRetry
-                ? _httpClientFactory.CreateClient("NoRetryClient")
-                : _httpClientFactory.CreateClient("RetryClient");
+                ? _httpClientFactory.CreateClient(HttpClients.NoRetryClient)
+                : _httpClientFactory.CreateClient(HttpClients.RetryClient);
             if (agent.Content.ContainsKey(AgentContentParameters.Authentication) 
                 && !string.IsNullOrWhiteSpace(agent.Content[AgentContentParameters.Authentication].Value))
             {
@@ -82,8 +78,8 @@ namespace AiCoreApi.SemanticKernel.Agents
             }
             if (agent.Content.ContainsKey(AgentContentParameters.CustomHeaderName) && agent.Content.ContainsKey(AgentContentParameters.CustomHeaderValue))
             {
-                var customHeaderName = ApplyParameters(agent.Content[AgentContentParameters.CustomHeaderName].Value, parameters);
-                var customHeaderValue = ApplyParameters(agent.Content[AgentContentParameters.CustomHeaderValue].Value, parameters);
+                var customHeaderName = await GetParameterValueAsync(AgentContentParameters.CustomHeaderName);
+                var customHeaderValue = await GetParameterValueAsync(AgentContentParameters.CustomHeaderValue);
                 if (!string.IsNullOrWhiteSpace(customHeaderName) && !string.IsNullOrWhiteSpace(customHeaderValue))
                    httpClient.DefaultRequestHeaders.Add(customHeaderName, customHeaderValue);
             }

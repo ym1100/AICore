@@ -44,6 +44,20 @@ namespace AiCoreApi.Models.DbModels
         DeepSeekLlm = 22,
         StabilityAi = 23,
         AzureLogAnalytics = 24,
+        GoogleSearchApi = 25,
+        Smtp = 26,
+        Imap = 27,
+        GraphApi = 28,
+        AzDoWiki = 29,
+        Qdrant = 30,
+        OpenSearch = 31,
+        Git = 32,
+        MemZero = 33,
+        Confluence = 34,
+        GeminiLlm = 35,
+        WikiJs = 36,
+        Mcp = 37,
+        OAuth = 38,
     }
 
     public static class ConnectionTypeExtensions
@@ -52,7 +66,8 @@ namespace AiCoreApi.Models.DbModels
             connectionType == ConnectionType.AzureOpenAiLlm ||
             connectionType == ConnectionType.OpenAiLlm ||
             connectionType == ConnectionType.CohereLlm ||
-            connectionType == ConnectionType.DeepSeekLlm;
+            connectionType == ConnectionType.DeepSeekLlm ||
+            connectionType == ConnectionType.GeminiLlm;
         public static bool IsEmbeddingConnection(this ConnectionType connectionType) =>
             connectionType == ConnectionType.AzureOpenAiEmbedding ||
             connectionType == ConnectionType.OpenAiEmbedding;

@@ -21,5 +21,10 @@ namespace AiCoreApi.Models.DbModels
         Common = 1,
         Version = 2,
         EntraCredentials = 3,
+        OpenTelemetry = 4,
+        LogLevel = 5,
+        Logging = 6,
+        SecretValue = 7,
+        AgentsFlow = 8,
     }
 }

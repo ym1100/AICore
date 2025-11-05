@@ -6,11 +6,14 @@ using Azure.Core;
 using Azure.Storage;
 using Azure;
 using Microsoft.SemanticKernel;
-using System.Web;
 using Azure.AI.DocumentIntelligence;
 using Azure.Storage.Blobs;
 using System.Text.RegularExpressions;
 using AiCoreApi.Common.Extensions;
+using Azure.AI.FormRecognizer.DocumentAnalysis;
+using BlobContentSource = Azure.AI.DocumentIntelligence.BlobContentSource;
+using ClassifierDocumentTypeDetails = Azure.AI.DocumentIntelligence.ClassifierDocumentTypeDetails;
+using DocumentClassifierDetails = Azure.AI.DocumentIntelligence.DocumentClassifierDetails;
 
 namespace AiCoreApi.SemanticKernel.Agents
 {
@@ -35,18 +38,27 @@ namespace AiCoreApi.SemanticKernel.Agents
             public const string Action = "action";
         }
 
+        private static class Actions
+        {
+            public const string BuildClassifier = "buildClassifier";
+            public const string ReturnDocumentTypes = "returnDocumentTypes";
+            public const string ReturnClassifiers = "returnClassifiers";
+            public const string ReturnModels = "returnModels";
+        }
+        private const string AzureCognitiveScope = "https://cognitiveservices.azure.com/.default";
+
         private readonly IEntraTokenProvider _entraTokenProvider;
         private readonly RequestAccessor _requestAccessor;
         private readonly ResponseAccessor _responseAccessor;
         private readonly IConnectionProcessor _connectionProcessor;
 
         public OcrBuildClassifierAgent(
+            IBaseAgentHelper baseAgentHelper,
             IEntraTokenProvider entraTokenProvider,
             RequestAccessor requestAccessor,
             ResponseAccessor responseAccessor,
             IConnectionProcessor connectionProcessor,
-            ExtendedConfig extendedConfig, 
-            ILogger<OcrBuildClassifierAgent> logger) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ILogger<OcrBuildClassifierAgent> logger) : base(baseAgentHelper, logger)
         {
             _entraTokenProvider = entraTokenProvider;
             _requestAccessor = requestAccessor;
@@ -56,76 +68,103 @@ namespace AiCoreApi.SemanticKernel.Agents
 
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
             var connections = await _connectionProcessor.List(_requestAccessor.WorkspaceId);
             var action = agent.Content.ContainsKey(AgentContentParameters.Action)
                 ? agent.Content[AgentContentParameters.Action].Value
-                : "buildClassifier";
-            if (action == "buildClassifier")
-                return await BuildClassifier(connections, agent, parameters);
-            return await ReturnDocumentTypes(connections, agent, parameters);
+                : Actions.BuildClassifier;
+            return action switch
+            {
+                Actions.BuildClassifier => await BuildClassifier(connections, agent, parameters),
+                Actions.ReturnModels => await ReturnModels(connections, agent),
+                Actions.ReturnClassifiers => await ReturnClassifiers(connections, agent),
+                _ => await ReturnDocumentTypes(connections, agent, parameters)
+            };
         }
 
-        public async Task<string> ReturnDocumentTypes(
-            List<ConnectionModel> connections,
-            AgentModel agent,
-            Dictionary<string, string> parameters)
+        private async Task<T> CreateOcrClientAsync<T>(ConnectionModel conn, Func<Uri, TokenCredential, T> tokenFactory, Func<Uri, AzureKeyCredential, T> keyFactory)
         {
-            var diConnectionName = agent.Content[AgentContentParameters.DocumentIntelligenceConnection].Value;
-            var ocrConnection = GetConnection(_requestAccessor, _responseAccessor, connections, ConnectionType.DocumentIntelligence, _debugMessageSenderName, connectionName: diConnectionName);
-            var classifierId = ApplyParameters(agent.Content[AgentContentParameters.ClassifierId].Value, parameters);
-
-            var ocrEndpoint = ocrConnection.Content["endpoint"];
-            var ocrEndpointUri = new Uri(ocrEndpoint);
-
-            var ocrAccessType = ocrConnection.Content.ContainsKey("accessType") ? ocrConnection.Content["accessType"] : "apiKey";
-            var ocrApiKey = ocrConnection.Content.ContainsKey("apiKey") ? ocrConnection.Content["apiKey"] : string.Empty;
-
-            DocumentIntelligenceAdministrationClient adminClient;
-            if (ocrAccessType == "apiKey")
+            var endpoint = new Uri(conn.Content["endpoint"]);
+            var accessType = conn.Content.TryGetValue("accessType", out var at) ? at : "apiKey";
+            if (accessType == "apiKey")
             {
-                adminClient = new DocumentIntelligenceAdministrationClient(ocrEndpointUri, new AzureKeyCredential(ocrApiKey));
+                var key = conn.Content["apiKey"];
+                return keyFactory(endpoint, new AzureKeyCredential(key));
             }
-            else
-            {
-                var accessToken = await _entraTokenProvider.GetAccessTokenObjectAsync(ocrAccessType, "https://cognitiveservices.azure.com/.default");
-                adminClient = new DocumentIntelligenceAdministrationClient(ocrEndpointUri, new StaticTokenCredential(accessToken.Token, accessToken.ExpiresOn));
-            }
-
-            var classifier = await adminClient.GetClassifierAsync(classifierId);
-            _responseAccessor.AddDebugMessage(_debugMessageSenderName, "OCR Build Classifier", $"Document Types: {ocrEndpoint}\nClassifier ID: {classifierId}");
-
-            var documentTypes = classifier.Value.DocumentTypes.Select(docType => docType.Key).ToList();
-            var result = documentTypes.ToJson() ?? "";
-            _responseAccessor.AddDebugMessage(_debugMessageSenderName, "OCR Build Classifier Result", $"Document Types: {result}");
-            return result;
+            var token = await _entraTokenProvider.GetAccessTokenObjectAsync(accessType, AzureCognitiveScope);
+            return tokenFactory(endpoint, new StaticTokenCredential(token.Token, token.ExpiresOn));
         }
 
-        public async Task<string> BuildClassifier(
-            List<ConnectionModel> connections,
-            AgentModel agent,
-            Dictionary<string, string> parameters)
+        private async Task<string> ReturnModels(List<ConnectionModel> connections, AgentModel agent)
+        {
+            var conn = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.DocumentIntelligence, _debugMessageSenderName, connectionName: agent.Content["documentIntelligenceConnection"].Value);
+            var client = await CreateOcrClientAsync(conn,
+                (uri, cred) => new DocumentModelAdministrationClient(uri, cred),
+                (uri, cred) => new DocumentModelAdministrationClient(uri, cred));
+
+
+            _responseAccessor.AddDebugMessage(_debugMessageSenderName, "OCR Document Models", string.Empty);
+            var models = client.GetDocumentModels().ToList();
+            var json = models.ToJson() ?? "";
+
+            _responseAccessor.AddDebugMessage(_debugMessageSenderName, "OCR Document Models Result", $"Models: {json}");
+            return json;
+        }
+
+        private async Task<string> ReturnClassifiers(List<ConnectionModel> connections, AgentModel agent)
+        {
+            var conn = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.DocumentIntelligence, _debugMessageSenderName, connectionName: agent.Content["documentIntelligenceConnection"].Value);
+            var client = await CreateOcrClientAsync(conn,
+                (uri, cred) => new DocumentIntelligenceAdministrationClient(uri, cred),
+                (uri, cred) => new DocumentIntelligenceAdministrationClient(uri, cred));
+
+            _responseAccessor.AddDebugMessage(_debugMessageSenderName, "OCR Document Models", string.Empty);
+            var classifiers = new List<DocumentClassifierDetails>();
+            await foreach (var c in client.GetClassifiersAsync()) classifiers.Add(c);
+
+            var json = classifiers.ToJson() ?? "";
+            _responseAccessor.AddDebugMessage(_debugMessageSenderName, "OCR Document Models Result", json);
+            return json;
+        }
+
+        private async Task<string> ReturnDocumentTypes(List<ConnectionModel> connections, AgentModel agent, Dictionary<string, string> parameters)
+        {
+            var classifierId = await GetParameterValueAsync("classifierId");
+            var conn = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.DocumentIntelligence, _debugMessageSenderName, connectionName: agent.Content["documentIntelligenceConnection"].Value);
+            var client = await CreateOcrClientAsync(conn,
+                (uri, cred) => new DocumentIntelligenceAdministrationClient(uri, cred),
+                (uri, cred) => new DocumentIntelligenceAdministrationClient(uri, cred));
+
+            _responseAccessor.AddDebugMessage(_debugMessageSenderName, "OCR Document Types", string.Empty);
+            var classifier = await client.GetClassifierAsync(classifierId);
+            var types = classifier.Value.DocumentTypes.Select(dt => dt.Key).ToList();
+
+            var json = types.ToJson() ?? "";
+            _responseAccessor.AddDebugMessage(_debugMessageSenderName, "OCR Document Types Result", json);
+            return json;
+        }
+
+        public async Task<string> BuildClassifier(List<ConnectionModel> connections, AgentModel agent, Dictionary<string, string> parameters)
         {
             var diConnectionName = agent.Content[AgentContentParameters.DocumentIntelligenceConnection].Value;
             var saConnectionName = agent.Content[AgentContentParameters.StorageAccountConnection].Value;
-            var ocrConnection = GetConnection(_requestAccessor, _responseAccessor, connections, ConnectionType.DocumentIntelligence, _debugMessageSenderName, connectionName: diConnectionName);
-            var blobConnection = GetConnection(_requestAccessor, _responseAccessor, connections, ConnectionType.StorageAccount, _debugMessageSenderName, connectionName: saConnectionName);
-            var classifierId = ApplyParameters(agent.Content[AgentContentParameters.ClassifierId].Value, parameters);
+            var ocrConnection = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.DocumentIntelligence, _debugMessageSenderName, connectionName: diConnectionName);
+            var blobConnection = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.StorageAccount, _debugMessageSenderName, connectionName: saConnectionName);
+            var classifierId = await GetParameterValueAsync(AgentContentParameters.ClassifierId);
             if (string.IsNullOrWhiteSpace(classifierId))
             {
                 throw new ArgumentException($"{AgentContentParameters.ClassifierId} cannot be empty");
             }
             var baseClassifierId = !agent.Content.ContainsKey(AgentContentParameters.BaseClassifierId) 
                 ? null 
-                : ApplyParameters(agent.Content[AgentContentParameters.BaseClassifierId].Value, parameters);
-            var containerName = ApplyParameters(agent.Content[AgentContentParameters.ContainerName].Value, parameters);
+                : await GetParameterValueAsync(AgentContentParameters.BaseClassifierId);
+            var containerName = await GetParameterValueAsync(AgentContentParameters.ContainerName);
             if (string.IsNullOrWhiteSpace(containerName))
             {
                 throw new ArgumentException($"{AgentContentParameters.ContainerName} cannot be empty");
             }
-            var documentTypesRaw = ApplyParameters(agent.Content[AgentContentParameters.DocumentTypes].Value, parameters);
+            var documentTypesRaw = await GetParameterValueAsync(AgentContentParameters.DocumentTypes);
             var documentTypes = Regex.Split(documentTypesRaw, @"\r?\n")
                 .Select(x => x.Trim())
                 .Where(s=>!string.IsNullOrWhiteSpace(s))

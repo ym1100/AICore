@@ -5,7 +5,6 @@ using AiCoreApi.Common.KernelMemory;
 using AiCoreApi.Models.ViewModels;
 using Microsoft.KernelMemory;
 using AiCoreApi.Data.Processors;
-using System.Web;
 using ConnectionType = AiCoreApi.Models.DbModels.ConnectionType;
 using AiCoreApi.Common.Extensions;
 
@@ -33,6 +32,7 @@ namespace AiCoreApi.SemanticKernel.Agents
         private readonly IFeatureFlags _featureFlags;
 
         public VectorSearchAgent(
+            IBaseAgentHelper baseAgentHelper,
             RequestAccessor requestAccessor,
             ResponseAccessor responseAccessor,
             IKernelMemoryProvider kernelMemoryProvider,
@@ -40,8 +40,7 @@ namespace AiCoreApi.SemanticKernel.Agents
             IConnectionProcessor connectionProcessor,
             ILoginProcessor loginProcessor,
             IFeatureFlags featureFlags,
-            ExtendedConfig extendedConfig,
-            ILogger<VectorSearchAgent> logger) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ILogger<VectorSearchAgent> logger) : base(baseAgentHelper, logger)
         {
             _requestAccessor = requestAccessor;
             _responseAccessor = responseAccessor;
@@ -54,10 +53,9 @@ namespace AiCoreApi.SemanticKernel.Agents
 
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
-            var queryString = ApplyParameters(agent.Content[AgentContentParameters.QueryString].Value, parameters);
+            var queryString = await GetParameterValueAsync(AgentContentParameters.QueryString);
             var embeddingConnectionName = agent.Content[AgentContentParameters.EmbeddingConnectionName].Value;
             var vectorDbConnectionName = agent.Content.ContainsKey(AgentContentParameters.VectorDBConnectionName)
                 ? agent.Content[AgentContentParameters.VectorDBConnectionName].Value
@@ -95,10 +93,10 @@ namespace AiCoreApi.SemanticKernel.Agents
 
             var vectorDbConnection = (string.IsNullOrEmpty(vectorDbConnectionName) || vectorDbConnectionName == "Internal Qdrant")
                 ? null
-                : GetConnection(_requestAccessor, _responseAccessor, connections, ConnectionType.AzureAiSearch, _debugMessageSenderName, connectionName: vectorDbConnectionName);
-            var embeddingConnection = GetConnection(_requestAccessor, _responseAccessor, connections, 
+                : await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, ConnectionType.AzureAiSearch, _debugMessageSenderName, connectionName: vectorDbConnectionName);
+            var embeddingConnection = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, 
                 new[] { ConnectionType.AzureOpenAiEmbedding, ConnectionType.OpenAiEmbedding }, _debugMessageSenderName, connectionName: embeddingConnectionName);
-            var llmConnection = GetConnection(_requestAccessor, _responseAccessor, connections, 
+            var llmConnection = await GetConnectionAsync(_requestAccessor, _responseAccessor, connections, 
                 new[] { ConnectionType.AzureOpenAiLlm, ConnectionType.OpenAiLlm, ConnectionType.CohereLlm }, _debugMessageSenderName, llmConnectionId);
             var vectorIndexName = embeddingConnection.Content.ContainsKey("indexName")
                 ? embeddingConnection.Content["indexName"]
@@ -113,24 +111,29 @@ namespace AiCoreApi.SemanticKernel.Agents
                 index: vectorIndexName,
                 limit: maxResultsCount,
                 filters: _featureFlags.IsEnabled(FeatureFlags.Names.Tagging) ? filters : null);
-            var result = searchResults.Results.Select(citation =>
-            {
-                var documentMetadata = _documentMetadataProcessor.Get(citation.DocumentId);
-                return new SearchItemModel
+            var result = searchResults.Results
+                .Select(citation =>
                 {
-                    SourceName = documentMetadata.Name,
-                    Link = documentMetadata.Url,
-                    CreateTime = documentMetadata.CreatedTime,
-                    UpdatedTime = documentMetadata.LastModifiedTime,
-                    SourceContentType = citation.SourceContentType,
-                    Texts = citation.Partitions.Select(partition => new SearchItemPartitionTextModel
+                    var documentMetadata = _documentMetadataProcessor.Get(citation.DocumentId);
+                    if (documentMetadata == null)
+                        return null;
+                    return new SearchItemModel
                     {
-                        Text = partition.Text,
-                        Relevance = partition.Relevance,
-                        PartNumber = Convert.ToInt32(partition.Tags.FirstOrDefault(tag => tag.Key.StartsWith("__part_n")).Value.FirstOrDefault())
-                    }).ToList(),
-                };
-            }).ToList();
+                        SourceName = documentMetadata.Name,
+                        Link = documentMetadata.Url,
+                        CreateTime = documentMetadata.CreatedTime,
+                        UpdatedTime = documentMetadata.LastModifiedTime,
+                        SourceContentType = citation.SourceContentType,
+                        Texts = citation.Partitions.Select(partition => new SearchItemPartitionTextModel
+                        {
+                            Text = partition.Text,
+                            Relevance = partition.Relevance,
+                            PartNumber = Convert.ToInt32(partition.Tags.FirstOrDefault(tag => tag.Key.StartsWith("__part_n")).Value.FirstOrDefault())
+                        }).ToList(),
+                    };
+                })
+                .Where(r => r != null)
+                .ToList();
             _responseAccessor.CurrentMessage.Text = result.ToJson();
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "DoCall Response", _responseAccessor.CurrentMessage.Text);
             return _responseAccessor.CurrentMessage.Text;

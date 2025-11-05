@@ -9,6 +9,8 @@ using AiCoreApi.Common.Extensions;
 using Microsoft.KernelMemory.Pipeline;
 using AiCoreApi.Common.KernelMemory;
 using static AiCoreApi.Common.ExceptionHandlingMiddleware;
+using Microsoft.KernelMemory;
+using System.Web;
 
 namespace AiCoreApi.Services.IngestionServices
 {
@@ -22,6 +24,7 @@ namespace AiCoreApi.Services.IngestionServices
         private readonly HttpClient _httpClient;
         private readonly ILogger<SharePointIngestionService> _logger;
         private readonly IDataIngestionHelperService _dataIngestionHelperService;
+        private readonly IKernelMemoryProvider _kernelMemoryProvider;
 
         public SharePointIngestionService(
             ExtendedConfig config,
@@ -31,16 +34,18 @@ namespace AiCoreApi.Services.IngestionServices
             ITaskProcessor taskProcessor,
             IHttpClientFactory httpClientFactory,
             ILogger<SharePointIngestionService> logger,
-            IDataIngestionHelperService dataIngestionHelperService)
+            IDataIngestionHelperService dataIngestionHelperService,
+            IKernelMemoryProvider kernelMemoryProvider)
         {
             _config = config;
             _fileIngestionClient = fileIngestionClient;
             _documentMetadataProcessor = documentMetadataProcessor;
             _connectionProcessor = connectionProcessor;
             _taskProcessor = taskProcessor;
-            _httpClient = httpClientFactory.CreateClient("NoRetryClient");
+            _httpClient = httpClientFactory.CreateClient(HttpClients.NoRetryClient);
             _logger = logger;
             _dataIngestionHelperService = dataIngestionHelperService;
+            _kernelMemoryProvider = kernelMemoryProvider;
         }
 
         private static string[]? _ext;
@@ -59,6 +64,143 @@ namespace AiCoreApi.Services.IngestionServices
                 return _ext;
             }
         }
+
+        public async Task<string> GetFileByPath(IngestionModel ingestion, string path)
+        {
+            // Retrieve connection
+            var sharePointConnectionId = Convert.ToInt32(ingestion.Content["ConnectionId"]);
+            var sharePointConnection = await _connectionProcessor.GetById(sharePointConnectionId)
+                                       ?? throw new InvalidOperationException($"SharePoint connection with Id = {sharePointConnectionId} not found.");
+            var connection = new SharePointConnection(sharePointConnection.Content);
+            // Graph client
+            var graph = new GraphServiceClient(
+                _httpClient,
+                new ClientSecretCredential(
+                    connection.TenantId,
+                    connection.ClientId,
+                    connection.ClientSecret),
+                new[] { "https://graph.microsoft.com/.default" });
+
+            var decoded = path.Split('|');
+            var driveId = "";
+            var itemId = "";
+            if (decoded.Length == 1)
+            {
+                path = path.Replace(" ", "%20");
+                var metadata = (await _documentMetadataProcessor.GetByIngestion(ingestion.IngestionId))
+                    .FirstOrDefault(x => x.Url.EndsWith(path));
+                if (metadata == null)
+                    throw new InvalidOperationException($"File with path '{path}' not found in metadata.");
+                var fileId = metadata.DocumentId.DecodeUniqueId().Split('/');
+                driveId = fileId[0];
+                itemId = fileId[1];
+            }
+            else if (decoded.Length == 2)
+            {
+                driveId = decoded[0];
+                itemId = decoded[1];
+            }
+            else
+                throw new InvalidOperationException($"Invalid path format: {path}, expected format is 'DriveId|ItemId'.");
+
+
+            // Download content as stream
+            var contentStream = await graph.Drives[driveId].Items[itemId].Content.GetAsync() ?? throw new InvalidOperationException($"Failed to retrieve file content for '{itemId}'.");
+
+            using var memory = new MemoryStream();
+            await contentStream.CopyToAsync(memory);
+            var bytes = memory.ToArray();
+
+            // Try to interpret as UTF-8 text; fallback to Base64
+            try
+            {
+                return System.Text.Encoding.UTF8.GetString(bytes);
+            }
+            catch
+            {
+                return Convert.ToBase64String(bytes);
+            }
+        }
+
+        public async Task<string> GetFile(IngestionModel ingestion, string fileId)
+        {
+            try
+            {
+                // Parse DriveId and ItemId from UniqueId
+                var decoded = fileId.DecodeUniqueId().Split('/');
+                if (decoded.Length != 2)
+                    throw new InvalidOperationException($"Invalid fileId format: {fileId}");
+                return await GetFileByPath(ingestion, $"{decoded[0]}|{decoded[1]}");
+
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, $"Failed to get file '{fileId}' from SharePoint.");
+                throw;
+            }
+        }
+
+        public async Task SetFile(IngestionModel ingestion, string fileId, string articleText)
+        {
+            try
+            {
+                // Retrieve connection
+                var sharePointConnectionId = Convert.ToInt32(ingestion.Content["ConnectionId"]);
+                var sharePointConnection = await _connectionProcessor.GetById(sharePointConnectionId)
+                    ?? throw new InvalidOperationException($"SharePoint connection with Id = {sharePointConnectionId} not found.");
+                var connection = new SharePointConnection(sharePointConnection.Content);
+
+                // Retrieve metadata
+                var metadata = _documentMetadataProcessor.Get(fileId)
+                    ?? throw new InvalidOperationException($"File '{fileId}' not found in metadata.");
+
+                // Graph client
+                var graph = new GraphServiceClient(
+                    _httpClient,
+                    new ClientSecretCredential(
+                        connection.TenantId,
+                        connection.ClientId,
+                        connection.ClientSecret),
+                    new[] { "https://graph.microsoft.com/.default" });
+
+                // Parse DriveId and ItemId from UniqueId
+                var decoded = fileId.DecodeUniqueId().Split('/');
+                if (decoded.Length != 2)
+                    throw new InvalidOperationException($"Invalid fileId format: {fileId}");
+
+                var driveId = decoded[0];
+                var itemId = decoded[1];
+
+                // Decide whether text or Base64 content was provided
+                byte[] bytes;
+                if (IsBase64String(articleText))
+                {
+                    bytes = Convert.FromBase64String(articleText);
+                }
+                else
+                {
+                    bytes = System.Text.Encoding.UTF8.GetBytes(articleText);
+                }
+
+                // Update file in SharePoint
+                using var stream = new MemoryStream(bytes);
+                await graph.Drives[driveId].Items[itemId].Content.PutAsync(stream);
+
+                _logger.LogInformation($"Updated file '{metadata.Name}' successfully in SharePoint.");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, $"Failed to set file '{fileId}' in SharePoint.");
+                throw;
+            }
+        }
+
+        private bool IsBase64String(string input)
+        {
+            Span<byte> buffer = new Span<byte>(new byte[input.Length]);
+            return Convert.TryFromBase64String(input, buffer, out _);
+        }
+
 
         public async Task<List<string>> GetAutoComplete(string parameterName, IngestionModel ingestionModel)
         {
@@ -157,6 +299,15 @@ namespace AiCoreApi.Services.IngestionServices
             var embeddingConnectionModel = new EmbeddingConnectionModel().Populate(embeddingConnection);
             await _dataIngestionHelperService.FillVectorDbConnection(ingestion, embeddingConnectionModel);
 
+            var connections = await _connectionProcessor.List(ingestion.WorkspaceId);
+            var llmConnection = connections.FirstOrDefault(x => x.Type.IsLlmConnection()); // Assuming there's a default LLM connection
+            var vectorDbConnectionId = ingestion.Content.ContainsKey(DataIngestionHelperService.Constants.VectorDbConnectionField) ? ingestion.Content[DataIngestionHelperService.Constants.VectorDbConnectionField] : "";
+
+            var vectorDbConnection = (string.IsNullOrEmpty(vectorDbConnectionId) || vectorDbConnectionId == "0")
+                ? null
+                : connections.FirstOrDefault(x => x.ConnectionId.ToString() == vectorDbConnectionId);
+            var kernelMemory = _kernelMemoryProvider.GetKernelMemory(llmConnection, embeddingConnection, vectorDbConnection);
+
             var excludedExtensions = GetExcludedExtensions(ingestion);
             var sharePointConnectionId = Convert.ToInt32(ingestion.Content["ConnectionId"]);
             var sharePointConnection = await _connectionProcessor.GetById(sharePointConnectionId);
@@ -180,7 +331,7 @@ namespace AiCoreApi.Services.IngestionServices
             await _taskProcessor.SetMessage(taskId, "Files calculation");
             var files = await GetFiles(graph, drive, driveItem, foldersToExclude, string.Empty, excludedExtensions);
 
-            await IndexDocuments(embeddingConnectionModel, ingestion, graph, files, taskId, translateStepModel);
+            await IndexDocuments(embeddingConnectionModel, ingestion, graph, files, taskId, translateStepModel, kernelMemory);
         }
 
         private static List<string> GetFoldersToExcludeAsList(string? excludeFolders)
@@ -221,9 +372,9 @@ namespace AiCoreApi.Services.IngestionServices
             }
         }
 
-        private async Task IndexDocuments(EmbeddingConnectionModel embeddingConnectionModel, IngestionModel ingestion, GraphServiceClient graph, List<File> filesInSharePoint, int taskId, TranslateStepModel translateStepModel)
+        private async Task IndexDocuments(EmbeddingConnectionModel embeddingConnectionModel, IngestionModel ingestion, GraphServiceClient graph, List<File> filesInSharePoint, int taskId, TranslateStepModel translateStepModel, IKernelMemory kernelMemory)
         {
-            var filesInDatabase = _documentMetadataProcessor.GetByIngestion(ingestion.IngestionId);
+            var filesInDatabase = await _documentMetadataProcessor.GetByIngestion(ingestion.IngestionId);
             // Remove files that were deleted from SharePoint
             await RemoveDeletedFiles(embeddingConnectionModel, filesInDatabase, filesInSharePoint, taskId);
             var i = 0;
@@ -237,8 +388,11 @@ namespace AiCoreApi.Services.IngestionServices
                     filesInDatabase.Remove(fileInDatabase);
                     if (fileInDatabase.LastModifiedTime >= fileInSharePoint.LastModifiedTime)
                     {
-                        // File in database is up to date
-                        continue;
+                        var search = await kernelMemory.SearchAsync("",
+                            embeddingConnectionModel.IndexName,
+                            filter: new MemoryFilter().ByDocument(fileInSharePoint.UniqueId));
+                        if (search.Results.Count > 0) // If the file already exists in the vector DB, skip re-upload
+                            continue;
                     }
                     // Remove file from kernel memory to update it
                     await _fileIngestionClient.Delete(embeddingConnectionModel, fileInSharePoint.UniqueId);

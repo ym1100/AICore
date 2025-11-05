@@ -31,7 +31,7 @@ namespace AiCoreApi.Services.ControllersServices
             var props = typeof(ExtendedConfig)
                 .GetProperties()
                 .ToList();
-            _extendedConfig.Reset();
+            _extendedConfig.Reset(_settingsProcessor);
 
             var settings = _settingsProcessor.Get(SettingType.Common);
             return props
@@ -44,7 +44,8 @@ namespace AiCoreApi.Services.ControllersServices
                     Tooltip = prop.GetCustomAttributes(false).OfType<TooltipAttribute>().FirstOrDefault()?.TooltipText ?? "",
                     DateType = prop.GetCustomAttributes(false).OfType<DataTypeAttribute>().FirstOrDefault()?.DataType.ToString() ?? DataTypeAttribute.ConfigDataTypeEnum.String.ToString(),
                     Description = prop.GetCustomAttributes(false).OfType<DescriptionAttribute>().FirstOrDefault()?.Description ?? "",
-                    Category = prop.GetCustomAttributes(false).OfType<CategoryAttribute>().FirstOrDefault()?.Category.GetDescription() ?? CategoryAttribute.ConfigCategoryEnum.Common.GetDescription()
+                    Category = prop.GetCustomAttributes(false).OfType<CategoryAttribute>().FirstOrDefault()?.Category.GetDescription() ?? CategoryAttribute.ConfigCategoryEnum.Common.GetDescription(),
+                    Options = prop.GetCustomAttributes(false).OfType<DataTypeAttribute>().FirstOrDefault()?.Options,
                 })
                 .ToList();
 
@@ -55,7 +56,7 @@ namespace AiCoreApi.Services.ControllersServices
             var settings = settingsViewModels
                 .ToDictionary(x => x.SettingId, x => x.Value);
             _settingsProcessor.Set(SettingType.Common, settings);
-            _extendedConfig.Reset();
+            _extendedConfig.Reset(_settingsProcessor);
         }
 
         public void Reboot()
@@ -78,7 +79,6 @@ namespace AiCoreApi.Services.ControllersServices
                 MenuBackColor2 = _extendedConfig.MenuBackColor2,
                 BackgroundColor = _extendedConfig.BackgroundColor,
                 PageTitle = _extendedConfig.PageTitle,
-                UseSearchTab = _extendedConfig.UseSearchTab,
                 UseMicrosoftSso = _extendedConfig.UseMicrosoftSso,
                 UseGoogleSso = _extendedConfig.UseGoogleSso,
                 UseInternalUsers = _extendedConfig.UseInternalUsers,
@@ -87,6 +87,11 @@ namespace AiCoreApi.Services.ControllersServices
                 AutoRenderImages = _extendedConfig.AutoRenderImages,
                 UseKeyVaultAppRegistration = _extendedConfig.UseKeyVaultAppRegistration,
                 UseGitStorage = _extendedConfig.UseGitStorage,
+                UseMcpServer = _extendedConfig.UseMcpServer,
+                UseWebHooks = _extendedConfig.UseWebHooks,
+                UsePublicCalls = _extendedConfig.UsePublicCalls,
+                DefaultMessageViewer = _extendedConfig.DefaultMessageViewer,
+                UseAgentsDescription = _extendedConfig.UseAgentsDescription,
                 FeatureFlags = _featureFlags.GetValues()
             };
         }

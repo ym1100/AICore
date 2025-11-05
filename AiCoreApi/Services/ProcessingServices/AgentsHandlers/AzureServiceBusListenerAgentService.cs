@@ -1,7 +1,9 @@
+using System.Text;
 using AiCoreApi.Common;
 using AiCoreApi.Common.Extensions;
 using AiCoreApi.Data.Processors;
 using AiCoreApi.Models.DbModels;
+using Azure.Core.Amqp;
 using Azure.Messaging.ServiceBus;
 
 namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
@@ -10,7 +12,7 @@ namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
     {
         private static readonly Dictionary<string, ServiceBusProcessor> ServiceBusProcessors = new();
         private static readonly Dictionary<string, ServiceBusClient> ServiceBusClients = new();
-        private readonly IEntraTokenProvider _entraTokenProvider;
+        private readonly IEntraTokenProvider _entraTokenProvider; 
         private readonly IAgentsProcessor _agentsProcessor; 
         private readonly IConnectionProcessor _connectionProcessor;
 
@@ -18,26 +20,23 @@ namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
             IEntraTokenProvider entraTokenProvider,
             ILoginProcessor loginProcessor,
             IAgentsProcessor agentsProcessor,
-            IServiceProvider serviceProvider,
+            IServiceScopeFactory scopeFactory,
             IDebugLogProcessor debugLogProcessor,
             ExtendedConfig extendedConfig,
             IConnectionProcessor connectionProcessor)
-            : base(loginProcessor, debugLogProcessor, extendedConfig, serviceProvider)
+            : base(loginProcessor, debugLogProcessor, extendedConfig, scopeFactory)
         {
             _entraTokenProvider = entraTokenProvider;
             _agentsProcessor = agentsProcessor;
             _connectionProcessor = connectionProcessor;
         }
 
-        public async Task ProcessTask()
+        public async Task ProcessTask(List<AgentModel> agents)
         {
-            var agents = await _agentsProcessor.List(null);
-            var schedulerAgents = agents.Where(agent => agent.Type == AgentType.AzureServiceBusListener).ToList();
+            var schedulerAgents = agents.Where(agent => agent.Type == AgentType.AzureServiceBusListener && agent.IsEnabled).ToList();
             var processedAgents = new List<string>();
             foreach (var agent in schedulerAgents)
             {
-                if(!agent.IsEnabled)
-                    continue;
                 if (!agent.Content.ContainsKey("lastResult"))
                     agent.Content.Add("lastResult", new ConfigurableSetting { Value = "", Code = "lastResult", Name = "Last Result" });
                 if (!agent.Content.ContainsKey("lastRun"))
@@ -118,7 +117,7 @@ namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
 
         private async Task ProcessErrorAsync(ProcessErrorEventArgs args, string currentAgentName)
         {
-            using var scope = ServiceProvider.CreateScope();
+            await using var scope = ScopeFactory.CreateAsyncScope();
             var agentsProcessor = scope.ServiceProvider.GetRequiredService<IAgentsProcessor>();
 
             var agents = await agentsProcessor.List(null);
@@ -131,15 +130,54 @@ namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
 
         private async Task ProcessMessageAsync(ProcessMessageEventArgs args, int runAs, string currentAgentName, string agentToCallName)
         {
-            using var scope = ServiceProvider.CreateScope();
+            await using var scope = ScopeFactory.CreateAsyncScope();
             var agentsProcessor = scope.ServiceProvider.GetRequiredService<IAgentsProcessor>();
 
             var agents = await agentsProcessor.List(null);
             var agent = agents.FirstOrDefault(item => item.Name == currentAgentName);
 
+            if (agent == null)
+            {
+                // Log or skip if agent not found
+                return;
+            }
+
             try
             {
-                var body = System.Text.Encoding.UTF8.GetString(args.Message.Body.ToArray());
+                string body = string.Empty;
+                var rawMessage = args.Message.GetRawAmqpMessage();
+
+                switch (rawMessage.Body.BodyType)
+                {
+                    case AmqpMessageBodyType.Data:
+                        if (rawMessage.Body.TryGetData(out var data) && data != null)
+                        {
+                            var allBytes = data.SelectMany(m => m.ToArray()).ToArray();
+                            if (allBytes.Length > 0)
+                            {
+                                body = Encoding.UTF8.GetString(allBytes);
+                            }
+                        }
+                        break;
+
+                    case AmqpMessageBodyType.Value:
+                        if (rawMessage.Body.TryGetValue(out var valueObj))
+                        {
+                            body = valueObj?.ToString() ?? string.Empty;
+                        }
+                        break;
+
+                    case AmqpMessageBodyType.Sequence:
+                        if (rawMessage.Body.TryGetSequence(out var sequence) && sequence != null)
+                        {
+                            body = string.Join(", ", sequence.Select(s => s?.ToString() ?? ""));
+                        }
+                        break;
+
+                    default:
+                        throw new NotSupportedException($"Unsupported message body type: {rawMessage.Body.BodyType}");
+                }
+
                 var parametersValues = new Dictionary<string, string>
                 {
                     {"parameter1", body}
@@ -181,6 +219,6 @@ namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
 
     public interface IAzureServiceBusListenerAgentService
     {
-        public Task ProcessTask();
+        public Task ProcessTask(List<AgentModel> agents);
     }
 }

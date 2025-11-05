@@ -68,10 +68,20 @@ public class AgentsController : ControllerBase
     }
 
     [HttpDelete("{agentId}")]
+    [CombinedAuthorize]
     [RoleAuthorize(Role.Admin, Role.Developer)]
     public async Task<IActionResult> Delete(int agentId)
     {
         await _agentsService.DeleteAgent(agentId);
+        return Ok(true);
+    }
+
+    [CombinedAuthorize]
+    [HttpDelete("workspace/{workspaceId}")]
+    [RoleAuthorize(Role.Admin, Role.Developer)]
+    public async Task<IActionResult> DeleteAgentsInWorkspace(int workspaceId)
+    {
+        await _agentsService.DeleteAgentsInWorkspace(workspaceId);
         return Ok(true);
     }
 
@@ -113,7 +123,7 @@ public class AgentsController : ControllerBase
     {
         var agentIdsList = agentIds.Split(',').Select(int.Parse).ToList();
         var result = await _agentsService.ExportAgents(agentIdsList);
-        return File(result, "application/zip", $"agents-{DateTime.UtcNow:yyyy-MM-dd-hh-mm}.zip");
+        return File(result, "application/zip", $"agents-{DateTime.UtcNow:yyyy-MM-dd-HH-mm}.zip");
     }
 
     [HttpPost("import")]
@@ -139,9 +149,9 @@ public class AgentsController : ControllerBase
     [HttpGet]
     [Route("{agentId}/history")]
     [RoleAuthorize(Role.Admin, Role.Developer)]
-    public async Task<IActionResult> GetHistory(int agentId)
+    public async Task<IActionResult> GetHistory(int agentId, [FromQuery]string parameterCode = "")
     {
-        var agentHistory = await _agentsService.GetHistory(agentId);
+        var agentHistory = await _agentsService.GetHistory(agentId, parameterCode);
         return Ok(agentHistory);
     }
 
@@ -149,10 +159,28 @@ public class AgentsController : ControllerBase
     [HttpGet]
     [Route("{agentId}/history/{title}")]
     [RoleAuthorize(Role.Admin, Role.Developer)]
-    public async Task<IActionResult> GetHistory(int agentId, string title)
+    public async Task<IActionResult> GetHistoryCode(int agentId, string title, [FromQuery] string parameterCode = "")
     {
-        var agentCode = await _agentsService.GetHistoryCode(agentId, title);
+        var agentCode = await _agentsService.GetHistoryCode(agentId, title, parameterCode);
         return Ok(agentCode);
+    }
+
+    [HttpGet]
+    [Route("mcp/{connectionName}")]
+    [RoleAuthorize(Role.Admin, Role.Developer)]
+    public async Task<IActionResult> GetMcpActions(string connectionName)
+    {
+        var mcpActions = await _agentsService.GetMcpActions(connectionName);
+        return Ok(mcpActions);
+    }
+
+    [HttpGet]
+    [Route("{agentId}/card")]
+    [RoleAuthorize(Role.Admin, Role.Developer)]
+    public async Task<IActionResult> GetCard(int agentId)
+    {
+        var cardHtml = await _agentsService.GetCard(agentId);
+        return Content(cardHtml, "text/html");
     }
 
 }

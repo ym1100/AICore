@@ -25,12 +25,18 @@ namespace AiCoreApi.Models.ViewModels
                 Files ??= new List<UploadFile>();
                 Files.Add(new UploadFile { Name = name, Size = size ?? Convert.FromBase64String(base64Data).Length, Base64Data = base64Data });
             }
+            public void AddSource(string name, string url)
+            {
+                Sources ??= new List<MessageSource>();
+                Sources.Add(new MessageSource { Name = name, Url = url });
+            }
             [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
             public List<DebugMessage>? DebugMessages { get; set; }
             [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
             public Dictionary<string, TokensSpent>? SpentTokens { get; set; }
             [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
             public CallOptions[]? Options { get; set; }
+            public string ChatItemId { get; set; } = string.Empty;
         }
 
         public class CallOptions
@@ -57,6 +63,7 @@ namespace AiCoreApi.Models.ViewModels
             public DateTime DateTime { get; set; } = DateTime.Now;
             public string Title { get; set; } = string.Empty;
             public string Details { get; set; } = string.Empty;
+            public int Level { get; set; } = 0;
         }
 
         public class UploadFile

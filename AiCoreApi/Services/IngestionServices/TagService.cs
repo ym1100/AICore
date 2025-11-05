@@ -35,7 +35,7 @@ namespace AiCoreApi.Services.IngestionServices
             _dataIngestionHelperService = dataIngestionHelperService;
         }
 
-        public async Task Process(int ingestionId, int taskId)
+        public async Task Process(int ingestionId, int taskId, string payload)
         {
             var ingestion = await _ingestionProcessor.GetIngestionById(ingestionId)
                 ?? throw new InvalidOperationException($"Data source '{ingestionId}' not found.");
@@ -46,7 +46,7 @@ namespace AiCoreApi.Services.IngestionServices
 
             var tags = ingestion.Tags.Select(t => t.Name).ToList();
             var azureConfig = GetAzureOpenAiConfig(embeddingConnection);
-            var documents = _documentProcessor.GetByIngestion(ingestionId);
+            var documents = await _documentProcessor.GetByIngestion(ingestionId);
 
             IMemoryDb memoryDb = embeddingModel.ConnectionType switch
             {

@@ -8,13 +8,15 @@ namespace AiCoreApi.Common.KernelMemory
     {
         private static SemaphoreSlim? _semaphore;
         private const string FilesCollection = "files";
-        private readonly IServiceProvider _serviceProvider;
         private readonly ExtendedConfig _config;
+        private readonly IHttpClientFactory _httpClientFactory;
 
-        public FileIngestionClient(IServiceProvider serviceProvider)
+        public FileIngestionClient(
+            ExtendedConfig config,
+            IHttpClientFactory httpClientFactory)
         {
-            _serviceProvider = serviceProvider;
-            _config = _serviceProvider.GetService<ExtendedConfig>();
+            _config = config;
+            _httpClientFactory = httpClientFactory;
             _semaphore ??= new SemaphoreSlim(_config.MaxParallelFileIngestionRequests, _config.MaxParallelFileIngestionRequests);
         }
 
@@ -23,13 +25,16 @@ namespace AiCoreApi.Common.KernelMemory
             ExecuteWithSemaphore(() => UploadInternal(embeddingConnectionModel, id, name, content, tags, translateStep, cancellationToken));
 
         public Task Upload(EmbeddingConnectionModel embeddingConnectionModel, string id, string? name, Stream content, Dictionary<string, List<string>> tags,
-            TranslateStepModel? translateStep = null, CancellationToken cancellationToken = default)
+            TranslateStepModel? translateStep = null, long? size = null, CancellationToken cancellationToken = default)
         {
             if (content.CanSeek && content.Position > 0)
                 content.Seek(0, SeekOrigin.Begin);
 
+            if (!size.HasValue)
+                size = content.Length;
+
             using var binaryReader = new BinaryReader(content);
-            var bytes = binaryReader.ReadBytes((int)content.Length);
+            var bytes = binaryReader.ReadBytes((int)size);
 
             return ExecuteWithSemaphore(() => UploadInternal(embeddingConnectionModel, id, name, bytes, tags, translateStep, cancellationToken));
         }
@@ -68,7 +73,7 @@ namespace AiCoreApi.Common.KernelMemory
             try
             {
                 var request = new UploadFileRequest(id, name, content, tags, embeddingConnectionModel, translateStep);
-                using var httpClient = GetClient();
+                var httpClient = GetClient();
                 using var response = await httpClient.PostAsJsonAsync(FilesCollection, request, cancellationToken);
                 response.EnsureSuccessStatusCode();
                 OnUploadCompleted(id);
@@ -85,7 +90,7 @@ namespace AiCoreApi.Common.KernelMemory
             {
                 var request = new HttpRequestMessage(HttpMethod.Delete, $"{FilesCollection}/{id}");
                 request.Content = new StringContent(embeddingConnectionModel.ToJson(), Encoding.UTF8, "application/json");
-                using var httpClient = GetClient();
+                var httpClient = GetClient();
                 using var response = await httpClient.SendAsync(request, cancellationToken);
                 response.EnsureSuccessStatusCode();
                 OnDeleteCompleted(id);
@@ -98,8 +103,7 @@ namespace AiCoreApi.Common.KernelMemory
 
         private HttpClient GetClient()
         {
-            var httpClientFactory = _serviceProvider.GetService<IHttpClientFactory>();
-            var httpClient = httpClientFactory.CreateClient();
+            var httpClient = _httpClientFactory.CreateClient();
             httpClient.BaseAddress = new Uri(_config.FileIngestionUrl.TrimEnd('/') + "/");
             return httpClient;
         }
@@ -213,7 +217,7 @@ namespace AiCoreApi.Common.KernelMemory
     public interface IFileIngestionClient
     {
         Task Upload(EmbeddingConnectionModel embeddingConnectionModel, string id, string? name, byte[] content, Dictionary<string, List<string>> tags, TranslateStepModel? translateStep = null, CancellationToken cancellationToken = default);
-        Task Upload(EmbeddingConnectionModel embeddingConnectionModel, string id, string? name, Stream content, Dictionary<string, List<string>> tags, TranslateStepModel? translateStep = null, CancellationToken cancellationToken = default);
+        Task Upload(EmbeddingConnectionModel embeddingConnectionModel, string id, string? name, Stream content, Dictionary<string, List<string>> tags, TranslateStepModel? translateStep = null, long? size = null, CancellationToken cancellationToken = default);
         Task Upload(EmbeddingConnectionModel embeddingConnectionModel, string id, string url, Dictionary<string, List<string>> tags, TranslateStepModel? translateStep = null, CancellationToken cancellationToken = default);
         Task Delete(EmbeddingConnectionModel embeddingConnectionModel, string id, CancellationToken cancellationToken = default);
     }

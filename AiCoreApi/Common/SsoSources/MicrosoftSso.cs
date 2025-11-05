@@ -32,6 +32,7 @@ namespace AiCoreApi.Common.SsoSources
         public static class Parameters
         {
             public const string Domain = "Domain";
+            public const string DailyTokenLimit = "DailyTokenLimit";
             public const string Group = "Group";
             public const string AutoAdmin = "AutoAdmin";
         }
@@ -47,7 +48,7 @@ namespace AiCoreApi.Common.SsoSources
 
         public async Task<ExtendedTokenModel> GetAccessTokenByCodeAsync(string code)
         {
-            using var httpClient = GetHttpClient();
+            var httpClient = GetHttpClient();
             var body = $"client_id={_extendedConfig.ClientId}"
                + $"&scope={Scope}"
                + $"&code={code}"
@@ -97,19 +98,26 @@ namespace AiCoreApi.Common.SsoSources
 
         public async Task<List<string>> GetUserGroups(ExtendedTokenModel extendedTokenModel)
         {
-            var content = await GetCachedAsync("https://graph.microsoft.com/v1.0/me/transitiveMemberOf", extendedTokenModel.AccessToken);
-            var groups = content.JsonGet<List<UserGroup>>("value") ?? new List<UserGroup>();
-            var groupNames = groups
-                .Select(userGroup => userGroup.DisplayName)
-                .Where(userGroupName => !string.IsNullOrEmpty(userGroupName))
-                .ToList();
-            var groupIds = groups
-                .Select(userGroup => userGroup.Id)
-                .Where(userGroupId => !string.IsNullOrEmpty(userGroupId))
-                .ToList();
-            return groupNames
-                .Union(groupIds)
-                .ToList();
+            try
+            {
+                var content = await GetCachedAsync("https://graph.microsoft.com/v1.0/me/transitiveMemberOf", extendedTokenModel.AccessToken);
+                var groups = content.JsonGet<List<UserGroup>>("value") ?? new List<UserGroup>();
+                var groupNames = groups
+                    .Select(userGroup => userGroup.DisplayName)
+                    .Where(userGroupName => !string.IsNullOrEmpty(userGroupName))
+                    .ToList();
+                var groupIds = groups
+                    .Select(userGroup => userGroup.Id)
+                    .Where(userGroupId => !string.IsNullOrEmpty(userGroupId))
+                    .ToList();
+                return groupNames
+                    .Union(groupIds)
+                    .ToList();
+            }
+            catch
+            {
+                return [];
+            }
         }
 
         public async Task<List<string>> GetRoleUsers(string rbacRoleName, ExtendedTokenModel extendedTokenModel)
@@ -138,7 +146,7 @@ namespace AiCoreApi.Common.SsoSources
             var cachedContent = await _distributedCache.GetStringAsync(cacheKey);   
             if (cachedContent != null)
                 return cachedContent;
-            using var httpClient = GetHttpClient();
+            var httpClient = GetHttpClient();
             var message = new HttpRequestMessage(HttpMethod.Get, url)
             {
                 Headers = { Authorization = new AuthenticationHeaderValue("Bearer", accessToken) }
@@ -154,7 +162,7 @@ namespace AiCoreApi.Common.SsoSources
             return content;
         }
 
-        private HttpClient GetHttpClient() => _httpClientFactory.CreateClient("RetryClient");
+        private HttpClient GetHttpClient() => _httpClientFactory.CreateClient(HttpClients.RetryClient);
 
         public class UserGroup
         {

@@ -16,15 +16,18 @@ namespace AiCoreApi.Services.IngestionServices
             _ingestionWorkerFactory = ingestionWorkerFactory;
         }
 
-        public async Task Process(int ingestionId, int taskId)
+        public async Task Process(int ingestionId, int taskId, string payload)
         {
             var ingestion =
                 await _ingestionProcessor.GetIngestionById(ingestionId) ??
                 throw new InvalidOperationException($"Data source '{ingestionId}' not found.");
 
             var service = _ingestionWorkerFactory.GetService(ingestion);
-            await service.Process(ingestion, taskId);
-
+            if (!ingestion.Content.ContainsKey(DataIngestionHelperService.Constants.AutoSyncField) ||
+                ingestion.Content[DataIngestionHelperService.Constants.AutoSyncField].ToLower() == "true")
+            {
+                await service.Process(ingestion, taskId);
+            }
             await _ingestionProcessor.SetSyncTime(ingestionId, DateTime.UtcNow);
         }
 

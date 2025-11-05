@@ -1,6 +1,5 @@
 ﻿using Microsoft.SemanticKernel;
 using AiCoreApi.Models.DbModels;
-using System.Web;
 using AiCoreApi.Common;
 using Microsoft.CodeAnalysis.CSharp.Scripting;
 using Microsoft.CodeAnalysis.Scripting;
@@ -19,66 +18,78 @@ using AiCoreApi.Common.Extensions;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis;
 using System.Runtime.Loader;
+using AiCoreApi.Common.Monitoring;
 
 namespace AiCoreApi.SemanticKernel.Agents
 {
     public class CsharpCodeAgent : BaseAgent, ICsharpCodeAgent
     {
-        private static ConcurrentDictionary<string, List<string>> _assemblyPaths = new();
-        private static ConcurrentDictionary<string, Script<string>> _compiledScripts = new();
+        private static readonly ConcurrentDictionary<string, List<string>> _assemblyPaths = new();
+        private static readonly ConcurrentDictionary<string, Script<string>> _compiledScripts = new(); 
+        private static readonly ConcurrentDictionary<string, Task> _compilationTasks = new();
 
         private string _debugMessageSenderName = "CSharpCodeAgent";
+        private string _keepContextAliveConstant = "// keep context alive";
 
         private static class AgentContentParameters
         {
             public const string CsharpCode = "csharpCode";
         }
 
-        private readonly IPlannerHelpers _plannerHelpers;
+        private readonly IAgentExecutor _agentExecutor;
         private readonly RequestAccessor _requestAccessor;
         private readonly ResponseAccessor _responseAccessor;
         private readonly ExtendedConfig _extendedConfig;
+        private readonly MonitoringConfig _monitoringConfig;
         private readonly ICacheAccessor _cacheAccessor;
         private readonly ILogger<CsharpCodeAgent> _logger;
+        private readonly IMetricsAccessor _metricsAccessor;
 
         public CsharpCodeAgent(
-            IPlannerHelpers plannerHelpers,
+            IBaseAgentHelper baseAgentHelper,
+            IAgentExecutor agentExecutor,
             RequestAccessor requestAccessor,
             ResponseAccessor responseAccessor,
             ExtendedConfig extendedConfig,
             ICacheAccessor cacheAccessor,
-            ILogger<CsharpCodeAgent> logger) : base(responseAccessor, requestAccessor, extendedConfig, logger)
+            ILogger<CsharpCodeAgent> logger,
+            IMetricsAccessor metricsAccessor) : base(baseAgentHelper, logger)
         {
-            _plannerHelpers = plannerHelpers;
+            _agentExecutor = agentExecutor;
             _requestAccessor = requestAccessor;
             _responseAccessor = responseAccessor;
             _extendedConfig = extendedConfig;
             _cacheAccessor = cacheAccessor;
             _cacheAccessor.KeyPrefix = "AgentExecution-";
             _logger = logger;
+            _metricsAccessor = metricsAccessor;
+            _monitoringConfig = baseAgentHelper.MonitoringConfig;
         }
+
+        public string BuildError { get; set; } = string.Empty;
 
         public async Task<string> DoCallWrapper(AgentModel agent, Dictionary<string, string> parameters) => await base.DoCallWrapper(agent, parameters);
 
         public override async Task<string> DoCall(AgentModel agent, Dictionary<string, string> parameters)
         {
-            parameters.ToList().ForEach(p => parameters[p.Key] = HttpUtility.HtmlDecode(p.Value));
             _debugMessageSenderName = $"{agent.Name} ({agent.Type})";
 
             // Insert user parameters into the code template
-            var csharpCode = ApplyParameters(agent.Content[AgentContentParameters.CsharpCode].Value, parameters);
+            var csharpCode = await GetParameterValueAsync(AgentContentParameters.CsharpCode);
 
             // If the code does not define "class Agent {...}", switch to quick mode
             var quickMode = !csharpCode.Replace(" ", "").Contains("classAgent");
 
             return quickMode
-                ? await QuickCall(parameters, csharpCode)
-                : await Call(parameters, csharpCode);
+                ? await QuickCall(agent, parameters, csharpCode)
+                : await Call(agent, parameters, csharpCode);
         }
 
-        private async Task<string> Call(Dictionary<string, string> parameters, string csharpCode)
+        private async Task<string> Call(AgentModel agent, Dictionary<string, string> parameters, string csharpCode)
         {
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "Execute C# Code", csharpCode);
+            // Check if the code contains a directive to not unload the agent 
+            var keepContextAlive = csharpCode.Contains(_keepContextAliveConstant, StringComparison.OrdinalIgnoreCase);
 
             // Clean the script code by removing #r "..." directives
             var cleanedCode = Regex.Replace(csharpCode, @"#r\s+""nuget:[^""]+""", "");
@@ -93,19 +104,47 @@ namespace AiCoreApi.SemanticKernel.Agents
             // If we haven't compiled a DLL for this code yet, do so
             if (!File.Exists(dllPath) || new FileInfo(dllPath).Length == 0 || (assemblyPathsCacheKey != "default" && !_assemblyPaths.ContainsKey(assemblyPathsCacheKey)))
             {
-                // Extract and resolve any NuGet directives
-
-                // See if we've already loaded & cached the assembly paths
-                _assemblyPaths.TryGetValue(assemblyPathsCacheKey, out var assemblyPaths);
-                if (assemblyPaths == null)
+                try
                 {
-                    assemblyPaths = await ResolveNuGetPackages(nugetDirectives);
-                    _assemblyPaths.TryAdd(assemblyPathsCacheKey, assemblyPaths);
-                }
+                    if (_compilationTasks.TryGetValue(dllPath, out var existingCompileTask))
+                    {
+                        await existingCompileTask;
+                    }
+                    else
+                    {
+                        var compileTask = Task.Run(async () =>
+                        {
+                            _assemblyPaths.TryGetValue(assemblyPathsCacheKey, out var assemblyPaths);
+                            if (assemblyPaths == null)
+                            {
+                                assemblyPaths = await ResolveNuGetPackages(agent, nugetDirectives);
+                                _assemblyPaths.TryAdd(assemblyPathsCacheKey, assemblyPaths);
+                            }
 
-                // Compile the code into a DLL
-                var compiler = new DynamicCompiler();
-                dllPath = compiler.CompileCodeToDll(cleanedCode, dllPath, assemblyPaths, scriptCacheKey);
+                            var compiler = new DynamicCompiler();
+                            compiler.CompileCodeToDll(cleanedCode, dllPath, assemblyPaths, scriptCacheKey);
+                        });
+
+                        if (!_compilationTasks.TryAdd(dllPath, compileTask))
+                        {
+                            compileTask = _compilationTasks[dllPath];
+                        }
+
+                        try
+                        {
+                            await compileTask;
+                        }
+                        finally
+                        {
+                            _compilationTasks.TryRemove(dllPath, out _);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    BuildError = ex.Message + " " + ex.InnerException?.Message;
+                    throw;
+                }
             }
 
             var references = _assemblyPaths.FirstOrDefault(x => x.Key == assemblyPathsCacheKey).Value;
@@ -120,7 +159,7 @@ namespace AiCoreApi.SemanticKernel.Agents
 
                 // Dynamically load and execute the compiled assembly
                 var executor = new DynamicAssemblyExecutor();
-                var methodInfo = executor.GetMethodInfo(dllPath, "Agent", "Run");
+                var methodInfo = executor.GetMethodInfo(dllPath, "Agent", "Run", keepContextAlive);
 
                 if (methodInfo == null)
                     throw new InvalidOperationException("The 'Run' method could not be found.");
@@ -145,12 +184,16 @@ namespace AiCoreApi.SemanticKernel.Agents
                 {
                     args = new object?[] { parameters, _requestAccessor, _responseAccessor, executeAgent, getCacheValue, setCacheValue, _logger };
                 }
+                else if (methodParameters.Length == 8)
+                {
+                    args = new object?[] { parameters, _requestAccessor, _responseAccessor, executeAgent, getCacheValue, setCacheValue, _logger, _metricsAccessor };
+                }
                 else
                 {
                     throw new InvalidOperationException("The 'Run' method has an unsupported parameter count.");
                 }
 
-                var result = executor.Execute(dllPath, "Agent", "Run", args, references)?.ToString();
+                var result = executor.Execute(dllPath, "Agent", "Run", args, references, keepContextAlive: keepContextAlive)?.ToString();
                 _responseAccessor.AddDebugMessage(_debugMessageSenderName, "C# Code Result", result);
                 return result;
             }
@@ -166,7 +209,7 @@ namespace AiCoreApi.SemanticKernel.Agents
         }
 
         // Quick mode – interpret the snippet directly with Roslyn's C# scripting
-        private async Task<string> QuickCall(Dictionary<string, string> parameters, string csharpCode)
+        private async Task<string> QuickCall(AgentModel agent, Dictionary<string, string> parameters, string csharpCode)
         {
             _responseAccessor.AddDebugMessage(_debugMessageSenderName, "Execute C# Code (quick)", csharpCode);
 
@@ -198,7 +241,7 @@ namespace AiCoreApi.SemanticKernel.Agents
                 _assemblyPaths.TryGetValue(assemblyPathsCacheKey, out var assemblyPaths);
                 if (assemblyPaths == null)
                 {
-                    assemblyPaths = await ResolveNuGetPackages(nugetDirectives);
+                    assemblyPaths = await ResolveNuGetPackages(agent, nugetDirectives);
                     _assemblyPaths.TryAdd(assemblyPathsCacheKey, assemblyPaths);
                 }
 
@@ -235,10 +278,9 @@ namespace AiCoreApi.SemanticKernel.Agents
         // Helper for chaining an agent call from within the code
         private string ExecuteAgent(string agentName, List<string>? parameters = null)
         {
-            _plannerHelpers.CsharpCodeAgent = this;
             try
             {
-                return _plannerHelpers.ExecuteAgent(agentName, parameters).GetAwaiter().GetResult();
+                return _agentExecutor.ExecuteAsync(agentName, parameters).GetAwaiter().GetResult();
             }
             catch (Exception e)
             {
@@ -268,7 +310,7 @@ namespace AiCoreApi.SemanticKernel.Agents
         }
 
         // Resolves the given set of packages (plus all dependencies) to local DLL files
-        private async Task<List<string>> ResolveNuGetPackages(List<(string packageName, string version)> packages)
+        private async Task<List<string>> ResolveNuGetPackages(AgentModel agent, List<(string packageName, string version)> packages)
         {
             var packagePaths = new List<string>();
             var cache = new SourceCacheContext();
@@ -301,20 +343,25 @@ namespace AiCoreApi.SemanticKernel.Agents
             if (_extendedConfig.UseNugetOrgFallback || repositories.Count == 0)
             {
                 var nugetSource = new PackageSource("https://api.nuget.org/v3/index.json");
-                repositories.Add(new SourceRepository(nugetSource, providers));
+                if(_extendedConfig.UseNugetOrgAsPrimaryFeed)
+                    repositories.Insert(0, new SourceRepository(nugetSource, providers));
+                else
+                    repositories.Add(new SourceRepository(nugetSource, providers));
             }
 
             var processedPackages = new HashSet<string>();
             foreach (var (packageName, version) in packages)
             {
                 await ResolvePackageAndDependencies(
+                    agent,
                     packageName,
                     version,
                     repositories,
                     cache,
                     logger,
                     packagePaths,
-                    processedPackages
+                    processedPackages,
+                    passSystemPackages: true
                 );
             }
             return packagePaths;
@@ -334,7 +381,6 @@ namespace AiCoreApi.SemanticKernel.Agents
         {
             FindPackageByIdResource? resource = null;
             NuGetVersion? selectedVersion = null;
-
             foreach (var repository in repositories)
             {
                 resource = await repository.GetResourceAsync<FindPackageByIdResource>();
@@ -360,13 +406,15 @@ namespace AiCoreApi.SemanticKernel.Agents
         }
 
         private async Task ResolvePackageAndDependencies(
+            AgentModel agent,
             string packageName,
             string version,
             List<SourceRepository> repositories,
             SourceCacheContext cache,
             ILogger logger,
             List<string> packagePaths,
-            HashSet<string> processedPackages)
+            HashSet<string> processedPackages,
+            bool passSystemPackages)
         {
             var currentFramework = NuGetFramework.ParseFolder($"net{Environment.Version.Major}.{Environment.Version.Minor}");
 
@@ -375,10 +423,15 @@ namespace AiCoreApi.SemanticKernel.Agents
             if (resource == null || selectedVersion == null)
                 throw new Exception($"NuGet package '{packageName}' not found in any repository");
 
+            if (!passSystemPackages && _extendedConfig.SkipNonExplicitSystemPackageLoad && packageName.StartsWith("System."))
+                return; // Skip System packages
 
             var packageKey = $"{packageName}.{selectedVersion}";
             if (processedPackages.Contains(packageKey))
                 return; // Already handled
+
+            if(_monitoringConfig.LogNugetPackageLoad)
+                _logger.LogCritical("[{DateTime}][Nuget Package Load] Agent: {Agent}, Package: {Login}", agent.Name, DateTime.UtcNow.ToString("g"), packageKey);
 
             processedPackages.Add(packageKey);
 
@@ -485,13 +538,15 @@ namespace AiCoreApi.SemanticKernel.Agents
                     try
                     {
                         await ResolvePackageAndDependencies(
+                            agent,
                             depPackageName,
                             depSelectedVersion.ToNormalizedString(),
                             repositories,
                             cache,
                             logger,
                             packagePaths,
-                            processedPackages
+                            processedPackages,
+                            passSystemPackages: false
                         );
                     }
                     catch (Exception e)
@@ -628,13 +683,18 @@ namespace AiCoreApi.SemanticKernel.Agents
         /// </summary>
         public class DynamicAssemblyExecutor
         {
-            public object Execute(string dllPath, string typeName, string methodName, object[] parameters, List<string>? references)
+            private static readonly ConcurrentDictionary<string, CustomAssemblyLoadContext> _persistentContexts = new();
+
+            public object Execute(string dllPath, string typeName, string methodName, object[] parameters, List<string>? references, bool keepContextAlive = false)
             {
-                using var alc = new CustomAssemblyLoadContext();
+                var alc = keepContextAlive 
+                    ? _persistentContexts.GetOrAdd(dllPath, path => new CustomAssemblyLoadContext()) 
+                    : new CustomAssemblyLoadContext();
+
                 try
                 {
-                    var loadedAssembly = alc.Assemblies.FirstOrDefault(a => a.Location == dllPath);
-                    var assembly = loadedAssembly ?? alc.LoadFromAssemblyPath(dllPath);
+                    var assembly = alc.Assemblies.FirstOrDefault(a => a.Location == dllPath) ?? alc.LoadFromAssemblyPath(dllPath);
+
                     if (references != null)
                     {
                         var processedFileNames = new List<string>();
@@ -648,32 +708,34 @@ namespace AiCoreApi.SemanticKernel.Agents
                             }
                         }
                     }
-                    var type = assembly.GetType(typeName);
-                    if (type == null)
-                        throw new Exception($"Type '{typeName}' not found in assembly {dllPath}.");
 
-                    var method = type.GetMethod(methodName);
-                    if (method == null)
-                        throw new Exception($"Method '{methodName}' not found on type '{typeName}'.");
-
+                    var type = assembly.GetType(typeName) ?? throw new Exception($"Type '{typeName}' not found.");
+                    var method = type.GetMethod(methodName) ?? throw new Exception($"Method '{methodName}' not found.");
                     var instance = Activator.CreateInstance(type);
+
                     return method.Invoke(instance, parameters);
                 }
                 finally
                 {
-                    alc.Unload();
-                    GC.Collect();
-                    GC.WaitForPendingFinalizers();
-                    GC.Collect();
+                    if (!keepContextAlive)
+                    {
+                        alc.Unload();
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                        GC.Collect();
+                    }
                 }
             }
 
-            public MethodInfo? GetMethodInfo(string dllPath, string typeName, string methodName)
+            public MethodInfo? GetMethodInfo(string dllPath, string typeName, string methodName, bool keepContextAlive = false)
             {
-                using var alc = new CustomAssemblyLoadContext();
+                var alc = keepContextAlive 
+                    ? _persistentContexts.GetOrAdd(dllPath, path => new CustomAssemblyLoadContext()) 
+                    : new CustomAssemblyLoadContext();
+
                 try
                 {
-                    var assembly = alc.LoadFromAssemblyPath(dllPath);
+                    var assembly = alc.Assemblies.FirstOrDefault(a => a.Location == dllPath) ?? alc.LoadFromAssemblyPath(dllPath);
                     var type = assembly.GetType(typeName);
                     if (type == null) return null;
 
@@ -682,12 +744,16 @@ namespace AiCoreApi.SemanticKernel.Agents
                 }
                 finally
                 {
-                    alc.Unload();
-                    GC.Collect();
-                    GC.WaitForPendingFinalizers();
-                    GC.Collect();
+                    if (!keepContextAlive)
+                    {
+                        alc.Unload();
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                        GC.Collect();
+                    }
                 }
             }
+
         }
     }
 
@@ -695,5 +761,6 @@ namespace AiCoreApi.SemanticKernel.Agents
     {
         Task AddAgent(AgentModel agent, Kernel kernel, List<string> pluginsInstructions);
         Task<string> DoCallWrapper(AgentModel agent, Dictionary<string, string> parameters);
+        string BuildError { get; set; }
     }
 }

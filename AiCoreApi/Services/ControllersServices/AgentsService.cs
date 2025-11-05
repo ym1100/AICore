@@ -2,12 +2,11 @@
 using AiCoreApi.Models.ViewModels;
 using AiCoreApi.Data.Processors;
 using AiCoreApi.Models.DbModels;
-using AiCoreApi.SemanticKernel.Agents;
 using AutoMapper;
 using AiCoreApi.Common.Extensions;
-using static AiCoreApi.SemanticKernel.Agents.CompositeAgent;
 using Microsoft.Extensions.Caching.Distributed;
 using AiCoreApi.Common;
+using AiCoreApi.SemanticKernel;
 using LibGit2Sharp;
 
 namespace AiCoreApi.Services.ControllersServices;
@@ -16,31 +15,45 @@ public class AgentsService : IAgentsService
 {
     private readonly IMapper _mapper;
     private readonly ILogger<AgentsService> _logger;
+    private readonly IMcpClient _mcpClient;
     private readonly ExtendedConfig _extendedConfig;
     private readonly IAgentsProcessor _agentsProcessor;
     private readonly IDistributedCache _distributedCache;
     private readonly ILoginProcessor _loginProcessor;
+    private readonly IConnectionProcessor _connectionProcessor;
     private readonly ITagsProcessor _tagsProcessor;
     private readonly RequestAccessor _requestAccessor;
+    private readonly IAgentsFlowDescriber _agentsFlowDescriber;
+    private readonly IAgentLifecycleService _agentLifecycleService;
+
+    private const int MaxCallsLimit = 1000;
 
     public AgentsService(
+        IMcpClient mcpClient,
         ExtendedConfig extendedConfig,
         IAgentsProcessor agentsProcessor, 
         IMapper mapper,
         ILogger<AgentsService> logger,
         IDistributedCache distributedCache,
         ILoginProcessor loginProcessor,
+        IConnectionProcessor connectionProcessor,
         ITagsProcessor tagsProcessor,
-        RequestAccessor requestAccessor)
+        RequestAccessor requestAccessor,
+        IAgentsFlowDescriber agentsFlowDescriber,
+        IAgentLifecycleService agentLifecycleService)
     {
+        _mcpClient = mcpClient;
         _extendedConfig = extendedConfig;
         _agentsProcessor = agentsProcessor;
         _mapper = mapper;
         _logger = logger;
         _distributedCache = distributedCache;
         _loginProcessor = loginProcessor;
+        _connectionProcessor = connectionProcessor;
         _tagsProcessor = tagsProcessor;
         _requestAccessor = requestAccessor;
+        _agentsFlowDescriber = agentsFlowDescriber;
+        _agentLifecycleService = agentLifecycleService;
     }
 
     private static readonly SemaphoreSlim GitRepoLock = new(1, 1);
@@ -52,9 +65,10 @@ public class AgentsService : IAgentsService
             throw new ArgumentException("Value should be 0.", nameof(AgentViewModel.AgentId));
 
         var agentModel = _mapper.Map<AgentModel>(agentViewModel);
+        await _agentLifecycleService.OnAddUpdateAsync(agentModel);
         var savedModel = await _agentsProcessor.Add(agentModel, workspaceId);
         var result = _mapper.Map<AgentViewModel>(savedModel);
-        await SaveGit();
+        await SaveGit(workspaceId);
         return result;
     }
 
@@ -64,9 +78,10 @@ public class AgentsService : IAgentsService
             throw new ArgumentException("Value should be not 0.", nameof(AgentViewModel.AgentId));
 
         var agentModel = _mapper.Map<AgentModel>(agentViewModel);
+        await _agentLifecycleService.OnAddUpdateAsync(agentModel);
         var savedModel = await _agentsProcessor.Update(agentModel);
         var result = _mapper.Map<AgentViewModel>(savedModel);
-        await SaveGit();
+        await SaveGit(agentModel.WorkspaceId);
         return result;
     }
 
@@ -79,8 +94,21 @@ public class AgentsService : IAgentsService
 
     public async Task DeleteAgent(int agentId)
     {
+        var agent = await _agentsProcessor.GetById(agentId);
+        await _agentLifecycleService.OnDeleteAsync(agentId);
         await _agentsProcessor.Delete(agentId);
-        await SaveGit();
+        await SaveGit(agent?.WorkspaceId);
+    }
+
+    public async Task DeleteAgentsInWorkspace(int workspaceId)
+    {
+        var agents = await _agentsProcessor.List(workspaceId);
+        foreach (var agent in agents)
+        {
+            await _agentLifecycleService.OnDeleteAsync(agent.AgentId);
+            await _agentsProcessor.Delete(agent.AgentId);
+        }
+        await SaveGit(workspaceId);
     }
 
     public async Task<List<ParameterModel>?> GetParameters(int agentId)
@@ -109,12 +137,12 @@ public class AgentsService : IAgentsService
         }
         agent.IsEnabled = isEnabled;
         await _agentsProcessor.Update(agent);
-        await SaveGit();
+        await SaveGit(agent.WorkspaceId);
     }
 
     public async Task<bool> IsAgentEnabled(string agentName)
     {
-        var agents = await _agentsProcessor.List(null);
+        var agents = await _agentsProcessor.List(_requestAccessor.WorkspaceId);
         var agent = agents.FirstOrDefault(a => a.Name == agentName);
         if (agent == null)
             return true;
@@ -147,23 +175,46 @@ public class AgentsService : IAgentsService
 
     private async Task<Dictionary<string, string>> PrepareAgentExportFiles(List<int> agentIdsList)
     {
-        var agents = await _agentsProcessor.List(null);
+        var agents = await _agentsProcessor.ListAll();
 
-        var agentsToExport = agents
-            .Where(agent => agentIdsList.Contains(agent.AgentId) && agent.Type != Models.DbModels.AgentType.Composite)
+        var agentsToExportDictionary = agents
+            .Where(agent => agentIdsList.Contains(agent.AgentId))
+            .ToDictionary(
+                key => key.AgentId,
+                value => new AgentModelProcessed
+                {
+                    AgentModel = value,
+                    Processed = false
+                });
+
+        while (agentsToExportDictionary.Any(x => !x.Value.Processed))
+        {
+            var nonProcessedAgents = agentsToExportDictionary
+                .Where(x => !x.Value.Processed)
+                .Select(x => x.Value.AgentModel)
+                .ToList();
+            foreach (var agentModel in nonProcessedAgents)
+            {
+                await _agentLifecycleService.OnExportAsync(agentModel, agentsToExportDictionary);
+            }
+        }
+
+        var agentsToExport = agentsToExportDictionary
+            .Select(x => x.Value.AgentModel)
             .ToList();
-
-        var compositeAgents = agents
-            .Where(agent => agentIdsList.Contains(agent.AgentId) && agent.Type == Models.DbModels.AgentType.Composite)
-            .ToList();
-
-        await HandleCompositeAgents(agentsToExport, agents, compositeAgents);
 
         var agentsToExportResult = _mapper.Map<List<AgentExportModel>>(agentsToExport);
         var fileMap = new Dictionary<string, string>();
-
+        var workspaceId = agentsToExport.FirstOrDefault(a => a.WorkspaceId != null)?.WorkspaceId;
+        var connections = await _connectionProcessor.List(workspaceId);
         foreach (var agent in agentsToExportResult)
         {
+            if (!string.IsNullOrEmpty(agent.LlmType))
+            {
+                var connectionId = int.Parse(agent.LlmType);
+                var connection = connections.FirstOrDefault(c => c.ConnectionId == connectionId);
+                agent.LlmType = connection?.Name ?? "0";
+            }
             foreach (var content in agent.Content)
             {
                 if (string.IsNullOrEmpty(content.Value.Extension))
@@ -177,41 +228,7 @@ public class AgentsService : IAgentsService
             var jsonName = $"{agent.Name}.json";
             fileMap[jsonName] = agent.ToJson(true);
         }
-
         return fileMap;
-    }
-
-
-    private async Task HandleCompositeAgents(List<AgentModel> agentsToExport, List<AgentModel> allAgents, List<AgentModel> compositeAgents)
-    {
-        foreach (var compositeAgent in compositeAgents)
-        {
-            var subAgentIds = compositeAgent.Content[CompositeAgent.AgentContentParameters.AgentsList]
-                .Value.JsonGet<Dictionary<string, bool>>()!
-                .Select(item => item.Key).ToList();
-
-            var subAgentsNames = subAgentIds.Select(subAgentId => allAgents.FirstOrDefault(agent => agent.AgentId.ToString() == subAgentId)?.Name).ToList();
-            compositeAgent.Content[AgentContentParameters.AgentsList].Value = subAgentsNames.ToJson();
-            agentsToExport.Add(compositeAgent);
-
-            // Add Agents to export list if they are not composite
-            var subAgentsToExport = allAgents.Where(agent => 
-                    subAgentIds.Contains(agent.AgentId.ToString()) 
-                    && agent.Type != Models.DbModels.AgentType.Composite
-                    && !agentsToExport.Select(item => item.AgentId).Contains(agent.AgentId)
-                )
-                .ToList();
-            agentsToExport.AddRange(subAgentsToExport);
-
-            // Handle Composite Agents
-            var subCompositeSubAgents = allAgents.Where(agent => 
-                    subAgentIds.Contains(agent.AgentId.ToString()) 
-                    && agent.Type == Models.DbModels.AgentType.Composite
-                    && !agentsToExport.Select(item => item.AgentId).Contains(agent.AgentId)
-                ).ToList();
-
-            await HandleCompositeAgents(agentsToExport, allAgents, subCompositeSubAgents);
-        }
     }
 
     public async Task<ImportAgentsResultModel> ImportAgents(IFormFile file, Dictionary<Models.ViewModels.AgentType, int> agentVersions, int workspaceId)
@@ -237,8 +254,17 @@ public class AgentsService : IAgentsService
                 }
             }
         }
+        var connections = await _connectionProcessor.List(workspaceId);
         foreach (var agentExportModel in agentExportModels)
         {
+            if (!string.IsNullOrEmpty(agentExportModel.LlmType))
+            {
+                if (!int.TryParse(agentExportModel.LlmType, out _))
+                {
+                    var connection = connections.FirstOrDefault(c => c.Name == agentExportModel.LlmType);
+                    agentExportModel.LlmType = connection?.ConnectionId.ToString() ?? "0";
+                }
+            }
             foreach (var agentExportModelContent in agentExportModel.Content)
             {
                 if (!string.IsNullOrEmpty(agentExportModelContent.Value.Extension) && content.ContainsKey(agentExportModelContent.Value.Value))
@@ -308,39 +334,37 @@ public class AgentsService : IAgentsService
 
     private async Task ImportAgentsConfirmed(List<AgentExportModel> agentExportModels, int workspaceId)
     {
-        var agents = (await _agentsProcessor.List(workspaceId)).Select(agent => agent.Name).ToList();
-        var nonCompositeAgents = agentExportModels.Where(agent => agent.Type != Models.ViewModels.AgentType.Composite.ToString()).ToList();
-        var compositeAgents = agentExportModels.Where(agent => agent.Type == Models.ViewModels.AgentType.Composite.ToString()).ToList();
-        foreach (var agent in nonCompositeAgents)
+        var agentsToImportDictionary = _mapper.Map<List<AgentModel>>(agentExportModels)
+            .ToDictionary(
+                key => key.Name,
+                value => new AgentModelProcessed
+                {
+                    AgentModel = value,
+                    Processed = false
+                });
+
+        var callsLimit = MaxCallsLimit;
+        while (agentsToImportDictionary.Any(x => !x.Value.Processed) && callsLimit > 0)
         {
-            await ImportAgentConfirmed(agent, workspaceId);
-            agents.Add(agent.Name);
-        }
-        var lastLoopWasNonEmpty = true;
-        while(compositeAgents.Count > 0 && lastLoopWasNonEmpty)
-        {
-            lastLoopWasNonEmpty = false;
-            foreach (var agent in compositeAgents.ToList())
+            callsLimit--;
+            var nonProcessedAgents = agentsToImportDictionary
+                .Where(x => !x.Value.Processed)
+                .Select(x => x.Value.AgentModel)
+                .ToList();
+            foreach (var agentModel in nonProcessedAgents)
             {
-                var subAgentNames = agent.Content[AgentContentParameters.AgentsList].Value.JsonGet<List<string>>();
-                // Check if all subagents are present in the system
-                if (subAgentNames.Any(subAgent => !agents.Contains(subAgent)))
-                    continue;
-
-                var subAgentsIds = (await _agentsProcessor.List(workspaceId))
-                    .Where(subAgent => subAgentNames.Contains(subAgent.Name))
-                    .Select(subAgent => subAgent.AgentId)
-                    .Distinct()
-                    .ToDictionary(key => key, value => true);
-                agent.Content[AgentContentParameters.AgentsList].Value = subAgentsIds.ToJson();
-
-                await ImportAgentConfirmed(agent, workspaceId);
-                agents.Add(agent.Name);
-                compositeAgents.Remove(agent);
-                lastLoopWasNonEmpty = true;
+                await _agentLifecycleService.OnImportAsync(agentModel, agentsToImportDictionary);
+                if (agentsToImportDictionary[agentModel.Name].Processed)
+                {
+                    await ImportAgentConfirmed(agentModel, workspaceId);
+                }
             }
         }
-        await SaveGit();
+        if (callsLimit <= 0)
+        {
+            _logger.LogError("Import agents process reached maximum calls limit. Some agents may not be imported.");
+        }
+        await SaveGit(workspaceId);
     }
 
     private string GeneratePastelColor()
@@ -372,13 +396,12 @@ public class AgentsService : IAgentsService
         return newTags;
     }
 
-    private async Task ImportAgentConfirmed(AgentExportModel agentExportModel, int workspaceId)
+    private async Task ImportAgentConfirmed(AgentModel agentModel, int workspaceId)
     {
-        var agentModel = _mapper.Map<AgentModel>(agentExportModel);
-        var agent = await _agentsProcessor.GetByName(agentExportModel.Name, workspaceId);
+        var agent = await _agentsProcessor.GetByName(agentModel.Name, workspaceId);
         if (agentModel.Tags.Count > 0)
         {
-            var existingTags = _tagsProcessor.List();
+            var existingTags = await _tagsProcessor.List();
             agentModel.Tags = await HandleImportTags(agentModel, existingTags);
         }
         if (agent == null)
@@ -445,7 +468,7 @@ public class AgentsService : IAgentsService
         return repoPath;
     }
 
-    private async Task SaveGit()
+    private async Task SaveGit(int? workspaceId)
     {
         if (!_extendedConfig.UseGitStorage)
             return;
@@ -453,10 +476,10 @@ public class AgentsService : IAgentsService
         {
             var gitBranch = _extendedConfig.GitStorageBranch;
             var repoPath = await EnsureClonedGitRepo();
-            var fileMap = await PrepareAgentExportFiles((await _agentsProcessor.List(null)).Select(a => a.AgentId).ToList());
+            var fileMap = await PrepareAgentExportFiles((await _agentsProcessor.List(workspaceId)).Select(a => a.AgentId).ToList());
             foreach (var kvp in fileMap)
             {
-                var fullPath = Path.Combine(repoPath, _extendedConfig.GitStoragePath.Trim('/'), kvp.Key);
+                var fullPath = Path.Combine(repoPath, _extendedConfig.GitStoragePath.Trim('/'), (workspaceId ?? 0).ToString(), kvp.Key);
                 Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
                 await File.WriteAllTextAsync(fullPath, kvp.Value);
             }
@@ -483,7 +506,7 @@ public class AgentsService : IAgentsService
         }
     }
 
-    public async Task<List<string>> GetHistory(int agentId)
+    public async Task<List<string>> GetHistory(int agentId, string? parameterCode)
     {
         var agent = await _agentsProcessor.GetById(agentId);
         if (agent == null || !_extendedConfig.UseGitStorage)
@@ -491,9 +514,14 @@ public class AgentsService : IAgentsService
 
         var gitBranch = _extendedConfig.GitStorageBranch;
         var repoPath = await EnsureClonedGitRepo();
-        var content = agent.Content.First();
-        var fileName = $"{agent.Name}-{content.Value.Code}.{content.Value.Extension}";
-        var relativePath = Path.Combine(_extendedConfig.GitStoragePath.Trim('/'), fileName).Replace("\\", "/");
+        var content = string.IsNullOrEmpty(parameterCode) || !agent.Content.ContainsKey(parameterCode)
+            ? agent.Content.FirstOrDefault(x => !string.IsNullOrEmpty(x.Value.Extension)).Value
+            : agent.Content[parameterCode];
+        if (content == null || string.IsNullOrEmpty(content.Extension))
+            return new();
+        var fileName = $"{agent.Name}-{content.Code}.{content.Extension}";
+        var workspaceId = agent.WorkspaceId ?? 0;
+        var relativePath = Path.Combine(_extendedConfig.GitStoragePath.Trim('/'), workspaceId.ToString(), fileName).Replace("\\", "/");
 
         var history = new List<string>();
 
@@ -523,7 +551,7 @@ public class AgentsService : IAgentsService
         return history;
     }
 
-    public async Task<string> GetHistoryCode(int agentId, string gitTitle)
+    public async Task<string> GetHistoryCode(int agentId, string gitTitle, string? parameterCode)
     {
         var agent = await _agentsProcessor.GetById(agentId);
         if (agent == null || !_extendedConfig.UseGitStorage)
@@ -531,9 +559,14 @@ public class AgentsService : IAgentsService
 
         var gitBranch = _extendedConfig.GitStorageBranch;
         var repoPath = await EnsureClonedGitRepo();
-        var content = agent.Content.First();
-        var fileName = $"{agent.Name}-{content.Value.Code}.{content.Value.Extension}";
-        var relativePath = Path.Combine(_extendedConfig.GitStoragePath.Trim('/'), fileName).Replace("\\", "/");
+        var content = string.IsNullOrEmpty(parameterCode) || !agent.Content.ContainsKey(parameterCode)
+            ? agent.Content.FirstOrDefault(x => !string.IsNullOrEmpty(x.Value.Extension)).Value
+            : agent.Content[parameterCode];
+        if (content == null || string.IsNullOrEmpty(content.Extension))
+            return string.Empty;
+        var fileName = $"{agent.Name}-{content.Code}.{content.Extension}";
+        var workspaceId = agent.WorkspaceId ?? 0;
+        var relativePath = Path.Combine(_extendedConfig.GitStoragePath.Trim('/'), workspaceId.ToString(), fileName).Replace("\\", "/");
 
         using (var repo = new Repository(repoPath))
         {
@@ -567,6 +600,85 @@ public class AgentsService : IAgentsService
         Commands.Checkout(repo, localBranch);
         return localBranch;
     }
+
+    public async Task<List<McpActionViewModel>> GetMcpActions(string connectionName)
+    {
+        var connection = string.IsNullOrEmpty(connectionName) 
+            ? null 
+            : (await _connectionProcessor.List(_requestAccessor.WorkspaceId)).FirstOrDefault(c => c.Name == connectionName);
+        if (connection == null)
+            return new List<McpActionViewModel>();
+
+        var serverUrl = connection.Content["serverUrl"].TrimEnd('/');
+        var customHeader = connection.Content.ContainsKey("customHeader") ? connection.Content["customHeader"] : "";
+
+        var result = await _mcpClient.GetActions(serverUrl, customHeader);
+        return result;
+    }
+
+    public async Task<string> GetCard(int agentId)
+    {
+        var agent = await _agentsProcessor.GetById(agentId);
+        if (agent == null)
+            return "<div>Agent not found</div>";
+        var agentsDescription = await _agentsFlowDescriber.GetAgentsDescription(agent.WorkspaceId ?? 0, agentId);
+
+        var parameters = await GetParameters(agentId);
+        var parametersHtml = parameters != null && parameters.Any() 
+            ? string.Join("", parameters.Select(p => $"<li>{p.Description}</li>"))
+            : "<li>No parameters defined</li>";
+
+        var outputDescription = agent.Content.ContainsKey("outputDescription") 
+            ? agent.Content["outputDescription"].Value 
+            : "No output description available";
+
+        var html = $@"
+<div>
+    <h2>{agent.Name}</h2>
+    
+    <div>
+        <h3>Description</h3>
+        <p>{agent.Description}</p>
+    </div>
+    
+    <div>
+        <h3>Parameters</h3>
+        <ul>
+            {parametersHtml}
+        </ul>
+    </div>
+    <div>
+        <h3>Agent Overview</h3>
+        <p>{agentsDescription.Description}</p>
+    </div>
+    {(
+        agentsDescription.CalledByAgents.Count > 0 
+        ? $@"<div>
+                <h3>Called By</h3>
+                <ul>
+                    {string.Join("", agentsDescription.CalledByAgents.Select(a => $"<li>{a}</li>"))}
+                </ul>
+            </div>"
+        : ""
+    )}
+    {(
+        agentsDescription.CallingAgents.Count > 0
+        ? $@"<div>
+                <h3>Calls</h3>
+                <ul>
+                    {string.Join("", agentsDescription.CallingAgents.Select(a => $"<li>{a}</li>"))}
+                </ul>
+            </div>"
+        : ""
+    )}    
+    <div>
+        <h3>Output</h3>
+        <p>{outputDescription}</p>
+    </div>
+</div>";
+
+        return html;
+    }
 }
 
 public interface IAgentsService
@@ -574,13 +686,16 @@ public interface IAgentsService
     Task<List<AgentViewModel>> ListAgents(int? workspaceId);
     Task<AgentViewModel> AddAgent(AgentViewModel agentViewModel, int workspaceId);
     Task<AgentViewModel> UpdateAgent(AgentViewModel agentViewModel);
-    Task DeleteAgent(int agentId); 
+    Task DeleteAgent(int agentId);
+    Task DeleteAgentsInWorkspace(int workspaceId);
     Task<List<ParameterModel>?> GetParameters(int agentId); 
     Task SwitchEnableAgent(int agentId, bool isEnabled);
     Task<bool> IsAgentEnabled(string agentName);
     Task<byte[]> ExportAgents(List<int> agentIdsList);
     Task<ImportAgentsResultModel> ImportAgents(IFormFile file, Dictionary<Models.ViewModels.AgentType, int> agentVersions, int workspaceId);
     Task ConfirmImportAgents(string confirmationId, int workspaceId);
-    Task<List<string>> GetHistory(int agentId);
-    Task<string> GetHistoryCode(int agentId, string gitTitle);
+    Task<List<string>> GetHistory(int agentId, string? parameterCode);
+    Task<string> GetHistoryCode(int agentId, string gitTitle, string? parameterCode);
+    Task<List<McpActionViewModel>> GetMcpActions(string connectionName);
+    Task<string> GetCard(int agentId);
 }

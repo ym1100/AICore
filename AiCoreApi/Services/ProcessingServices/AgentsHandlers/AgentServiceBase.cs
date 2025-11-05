@@ -11,19 +11,19 @@ namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
     {
         private readonly ILoginProcessor _loginProcessor;
         private readonly IDebugLogProcessor _debugLogProcessor;
-        private readonly ExtendedConfig _extendedConfig;
-        protected readonly IServiceProvider ServiceProvider;
+        private readonly ExtendedConfig _extendedConfig; 
+        protected readonly IServiceScopeFactory ScopeFactory;
 
         public AgentServiceBase(
             ILoginProcessor loginProcessor,
             IDebugLogProcessor debugLogProcessor,
             ExtendedConfig extendedConfig,
-            IServiceProvider serviceProvider)
+            IServiceScopeFactory scopeFactory)
         {
             _loginProcessor = loginProcessor;
             _debugLogProcessor = debugLogProcessor;
             _extendedConfig = extendedConfig;
-            ServiceProvider = serviceProvider;
+            ScopeFactory = scopeFactory;
         }
 
         public async Task RunAgent(string sender, List<AgentModel> allAgents, AgentModel handlerAgent, string agentToCallName, int runAs, Dictionary<string, string> parametersValues)
@@ -44,12 +44,15 @@ namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
 
         public async Task<string> RunAgent(string sender, AgentModel agentToCallModel, int runAs, Dictionary<string, string> parametersValues)
         {
+            var result = "";
+            var login = "";
+            var currentMessage = new MessageDialogViewModel.Message();
             try
             {
                 var runAsUser = await _loginProcessor.GetById(runAs);
                 if (runAsUser == null)
                     return "User not found";
-                await using (var scope = ServiceProvider.CreateAsyncScope())
+                await using (var scope = ScopeFactory.CreateAsyncScope())
                 {
                     var userContextAccessor = scope.ServiceProvider.GetRequiredService<UserContextAccessor>();
                     var requestAccessor = scope.ServiceProvider.GetRequiredService<RequestAccessor>();
@@ -73,52 +76,65 @@ namespace AiCoreApi.Services.ProcessingServices.AgentsHandlers
                     {
                         requestAccessor.UseDebug = true;
                     }
+
                     userContextAccessor.SetLoginId(runAs);
                     UserContextAccessor.AsyncScheduledLoginId.Value = runAs;
-                    var result = "";
-                    if (agentToCallModel.Type == AgentType.Composite)
+                    result = agentToCallModel.Type switch
                     {
-                        var compositeAgent = scope.ServiceProvider.GetRequiredService<ICompositeAgent>();
-                        result = await compositeAgent.DoCallWrapper(agentToCallModel, parametersValues);
-                    }
-                    else if (agentToCallModel.Type == AgentType.CsharpCode)
-                    {
-                        var csharpCodeAgent = scope.ServiceProvider.GetRequiredService<ICsharpCodeAgent>();
-                        result = await csharpCodeAgent.DoCallWrapper(agentToCallModel, parametersValues);
-                    }
-                    else if (agentToCallModel.Type == AgentType.PythonCode)
-                    {
-                        var pythonCodeAgent = scope.ServiceProvider.GetRequiredService<IPythonCodeAgent>();
-                        result = await pythonCodeAgent.DoCallWrapper(agentToCallModel, parametersValues);
-                    }
-
-                    if (_extendedConfig.AllowDebugMode && _extendedConfig.DebugMessagesStorageEnabled)
-                    {
-                        var parametersString = string.Join(Environment.NewLine, parametersValues.Select(x => $" - {x.Key}: {x.Value}"));
-                        var responseAccessor = scope.ServiceProvider.GetRequiredService<ResponseAccessor>();
-                        await _debugLogProcessor.Add(
-                            runAsUser.Login,
-                            $"Agent ({sender}): {agentToCallModel.Name}{Environment.NewLine}Parameters:{Environment.NewLine}{parametersString}",
-                            new MessageDialogViewModel
-                            {
-                                Messages = new List<MessageDialogViewModel.Message>
-                                {
-                                    new()
-                                    {
-                                        Text = result,
-                                        SpentTokens = responseAccessor.CurrentMessage.SpentTokens,
-                                        DebugMessages = responseAccessor.CurrentMessage.DebugMessages
-                                    }
-                                }
-                            }, agentToCallModel.WorkspaceId ?? 0);
-                    }
-                    return result;
+                        AgentType.Composite => await scope.ServiceProvider.GetRequiredService<ICompositeAgent>()
+                            .DoCallWrapper(agentToCallModel, parametersValues),
+                        AgentType.CsharpCode => await scope.ServiceProvider.GetRequiredService<ICsharpCodeAgent>()
+                            .DoCallWrapper(agentToCallModel, parametersValues),
+                        AgentType.PythonCode => await scope.ServiceProvider.GetRequiredService<IPythonCodeAgent>()
+                            .DoCallWrapper(agentToCallModel, parametersValues),
+                        AgentType.NodeJsCode => await scope.ServiceProvider.GetRequiredService<INodeJsCodeAgent>()
+                            .DoCallWrapper(agentToCallModel, parametersValues),
+                        AgentType.CompositeCSharp => await scope.ServiceProvider.GetRequiredService<ICompositeCSharpAgent>()
+                            .DoCallWrapper(agentToCallModel, parametersValues),
+                        AgentType.CompositePython => await scope.ServiceProvider.GetRequiredService<ICompositePythonAgent>()
+                            .DoCallWrapper(agentToCallModel, parametersValues),
+                        AgentType.CompositeLoop => await scope.ServiceProvider.GetRequiredService<ICompositeLoopAgent>()
+                            .DoCallWrapper(agentToCallModel, parametersValues),
+                        AgentType.CompositeLoopV2 => await scope.ServiceProvider.GetRequiredService<ICompositeLoopV2Agent>()
+                            .DoCallWrapper(agentToCallModel, parametersValues),
+                        AgentType.Flow => await scope.ServiceProvider.GetRequiredService<IFlowAgent>()
+                            .DoCallWrapper(agentToCallModel, parametersValues),
+                        _ => throw new NotSupportedException($"Unsupported agent type: {agentToCallModel.Type}")
+                    };
+                    var responseAccessor = scope.ServiceProvider.GetRequiredService<ResponseAccessor>();
+                    login = runAsUser.Login;
+                    currentMessage = responseAccessor.CurrentMessage;
                 }
             }
             catch (Exception e)
             {
                 return $"Error: {e.Message}";
             }
+            finally
+            {
+                if (_extendedConfig.AllowDebugMode && _extendedConfig.DebugMessagesStorageEnabled)
+                {
+                    var parametersString = string.Join(Environment.NewLine,
+                        parametersValues.Select(x => $" - {x.Key}: {x.Value}"));
+                    await _debugLogProcessor.Add(
+                        login,
+                        $"Agent ({sender}): {agentToCallModel.Name}{Environment.NewLine}Parameters:{Environment.NewLine}{parametersString}",
+                        new MessageDialogViewModel
+                        {
+                            Messages = new List<MessageDialogViewModel.Message>
+                            {
+                                new()
+                                {
+                                    Text = result,
+                                    SpentTokens = currentMessage.SpentTokens,
+                                    DebugMessages = currentMessage.DebugMessages
+                                }
+                            }
+                        }, agentToCallModel.WorkspaceId ?? 0);
+                }
+
+            }
+            return result;
         }
     }
 }
